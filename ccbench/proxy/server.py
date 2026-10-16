@@ -1,0 +1,359 @@
+"""OpenAI-compatible compression proxy between OpenCode and vLLM.
+
+OpenCode is configured with ``baseURL = http://<host>:<port>/t/<trial_id>/v1``.
+The orchestrator registers each trial (its method, model and output dir)
+before launching Harbor, and finishes it afterwards.
+
+Every request of a trial is serialised (one in flight per trial), so phases
+never overlap. For each request the proxy records wall-clock phase boundaries
+that are later integrated against the Zeus GPU power timeline:
+
+  compress_start .. compress_end              method.compress() incl. aux/LLM sub-calls
+  infer_start .. first_token .. infer_end     the target-model call
+
+and, when Zeus can read RAPL on this host, per-phase CPU energy windows.
+
+Run:  uv run python -m ccbench.proxy.server
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from ccbench import config as C
+from ccbench.energy.cpu import CpuMeter
+from ccbench.proxy import messages as M
+from ccbench.proxy.methods import Method, MethodContext, build
+
+app = FastAPI(title="ccbench proxy")
+_client: httpx.AsyncClient | None = None
+_cpu: CpuMeter | None = None
+
+
+def http() -> httpx.AsyncClient:
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(3600.0, connect=10.0))
+    return _client
+
+
+def cpu() -> CpuMeter:
+    global _cpu
+    if _cpu is None:
+        _cpu = CpuMeter()
+    return _cpu
+
+
+@dataclass
+class Trial:
+    trial_id: str
+    method_name: str
+    model: C.ModelSpec
+    trial_dir: Path
+    method: Method
+    meta: dict
+    created: float = field(default_factory=time.time)
+    turn: int = 0
+    calls: int = 0
+    censored: str | None = None
+    errors: int = 0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def log_path(self) -> Path:
+        return self.trial_dir / "proxy.jsonl"
+
+    def log(self, rec: dict) -> None:
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+TRIALS: dict[str, Trial] = {}
+
+
+# ----------------------------------------------------------------------------
+# Admin API (used by the orchestrator)
+# ----------------------------------------------------------------------------
+@app.get("/health")
+async def health() -> dict:
+    return {"ok": True, "trials": list(TRIALS), "upstream": C.VLLM_URL, "cpu_energy": cpu().enabled}
+
+
+@app.post("/admin/trials")
+async def register(req: Request) -> dict:
+    b = await req.json()
+    tid, method_name, model_key = b["trial_id"], b["method"], b["model"]
+    if tid in TRIALS:
+        raise HTTPException(409, f"trial {tid} already registered")
+    trial_dir, run_dir = Path(b["trial_dir"]), Path(b["run_dir"])
+    trial_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    spec = C.MODELS[model_key]
+    ctx = MethodContext(model=spec, upstream_url=b.get("upstream_url", C.VLLM_URL),
+                        aux_url=b.get("aux_url", C.AUX_URL), trial_id=tid,
+                        trial_dir=trial_dir, run_dir=run_dir, meta=b.get("meta", {}))
+    method = await asyncio.to_thread(build, method_name, ctx)
+    TRIALS[tid] = Trial(tid, method_name, spec, trial_dir, method, b.get("meta", {}))
+    cpu().begin(f"{tid}:trial")
+    return {"ok": True, "trial_id": tid}
+
+
+@app.post("/admin/trials/{tid}/finish")
+async def finish(tid: str, accept: bool = True) -> dict:
+    t = TRIALS.get(tid)
+    if t is None:
+        raise HTTPException(404, f"unknown trial {tid}")
+    async with t.lock:  # waits for any in-flight request (and its log write)
+        TRIALS.pop(tid, None)
+        summary = await asyncio.to_thread(t.method.finish, accept)
+    out = {"trial_id": tid, "method": t.method_name, "turns": t.turn, "calls": t.calls,
+           "censored": t.censored, "errors": t.errors, "accepted": accept,
+           "cpu_trial_j": cpu().end(f"{tid}:trial"), "method_stats": summary}
+    (t.trial_dir / "proxy_summary.json").write_text(json.dumps(out, indent=2))
+    return out
+
+
+# ----------------------------------------------------------------------------
+# OpenAI surface
+# ----------------------------------------------------------------------------
+def _trial(tid: str) -> Trial:
+    t = TRIALS.get(tid)
+    if t is None:
+        raise HTTPException(404, f"trial {tid} is not registered with the proxy")
+    return t
+
+
+@app.get("/t/{tid}/v1/models")
+async def models(tid: str) -> dict:
+    t = _trial(tid)
+    return {"object": "list", "data": [{"id": t.model.key, "object": "model", "owned_by": "ccbench"}]}
+
+
+def _upstream_body(t: Trial, body: dict, messages: list[dict]) -> dict:
+    up = {k: v for k, v in body.items() if k not in ("max_completion_tokens", "stream_options")}
+    requested = body.get("max_tokens") or body.get("max_completion_tokens") or C.MAX_OUTPUT_TOKENS
+    up.update(
+        model=t.model.key,
+        messages=messages,
+        max_tokens=min(int(requested), C.MAX_OUTPUT_TOKENS),
+        stream=True,
+        stream_options={"include_usage": True},
+        **t.model.sampling,
+        **t.model.no_think,
+    )
+    return up
+
+
+async def _stream_upstream(up: dict) -> dict:
+    """Consume vLLM's SSE stream; return the assembled message and timings."""
+    content: list[str] = []
+    reasoning: list[str] = []
+    tool_calls: dict[int, dict] = {}
+    finish_reason = None
+    usage: dict = {}
+    first_token = None
+    async with http().stream("POST", f"{C.VLLM_URL}/v1/chat/completions", json=up) as r:
+        if r.status_code != 200:
+            text = (await r.aread()).decode("utf-8", "replace")
+            return {"error": {"status": r.status_code, "body": text[:4000]}}
+        async for line in r.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except json.JSONDecodeError:
+                return {"error": {"status": 502, "body": f"malformed upstream chunk: {data[:500]}"}}
+            if chunk.get("error"):
+                return {"error": {"status": 502, "body": json.dumps(chunk["error"])[:4000]}}
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            for ch in chunk.get("choices") or []:
+                d = ch.get("delta") or {}
+                got = False
+                if d.get("content"):
+                    content.append(d["content"])
+                    got = True
+                rc = d.get("reasoning_content") or d.get("reasoning")
+                if rc:
+                    reasoning.append(rc)
+                    got = True
+                for tc in d.get("tool_calls") or []:
+                    got = True
+                    slot = tool_calls.setdefault(tc.get("index", 0), {
+                        "id": None, "type": "function", "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+                if got and first_token is None:
+                    first_token = time.time()
+                if ch.get("finish_reason"):
+                    finish_reason = ch["finish_reason"]
+    if finish_reason is None:
+        return {"error": {"status": 502, "body": "upstream stream ended without finish_reason"}}
+    msg: dict[str, Any] = {"role": "assistant", "content": "".join(content) or None}
+    calls = [tool_calls[i] for i in sorted(tool_calls)]
+    for c in calls:
+        c["id"] = c["id"] or f"call_{uuid.uuid4().hex[:24]}"
+    if calls:
+        msg["tool_calls"] = calls
+    return {"message": msg, "finish_reason": finish_reason, "usage": usage,
+            "first_token": first_token, "reasoning_chars": sum(map(len, reasoning))}
+
+
+def _sse(model: str, msg: dict, finish_reason: str, usage: dict):
+    cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
+
+    def chunk(delta: dict | None, fr: str | None = None, usage_: dict | None = None) -> bytes:
+        o: dict[str, Any] = {"id": cid, "object": "chat.completion.chunk", "created": created,
+                             "model": model,
+                             "choices": [] if delta is None else
+                             [{"index": 0, "delta": delta, "finish_reason": fr}]}
+        if usage_ is not None:
+            o["usage"] = usage_
+        return f"data: {json.dumps(o)}\n\n".encode()
+
+    async def gen():
+        yield chunk({"role": "assistant", "content": msg.get("content") or ""})
+        for i, tc in enumerate(msg.get("tool_calls") or []):
+            yield chunk({"tool_calls": [{"index": i, "id": tc["id"], "type": "function",
+                                         "function": tc["function"]}]})
+        yield chunk({}, finish_reason)
+        if usage:
+            yield chunk(None, usage_=usage)
+        yield b"data: [DONE]\n\n"
+
+    return gen()
+
+
+def _respond(want_stream: bool, model: str, msg: dict, finish_reason: str, usage: dict):
+    if want_stream:
+        return StreamingResponse(_sse(model, msg, finish_reason, usage), media_type="text/event-stream")
+    return JSONResponse({"id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "object": "chat.completion",
+                         "created": int(time.time()), "model": model,
+                         "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+                         "usage": usage})
+
+
+async def _count_prompt_tokens(t: Trial, body: dict, messages: list[dict]) -> int | None:
+    """Token count of the *uncompressed* request (original messages and tool schema)."""
+    try:
+        r = await http().post(f"{C.VLLM_URL}/tokenize", json={
+            "model": t.model.key, "messages": messages, "tools": body.get("tools"),
+            "add_generation_prompt": True, **t.model.no_think})
+        return r.json().get("count") if r.status_code == 200 else None
+    except Exception:
+        return None
+
+
+@app.post("/t/{tid}/v1/chat/completions")
+async def chat(tid: str, req: Request):
+    t = _trial(tid)
+    body = await req.json()
+    t_recv = time.time()
+    is_agent = bool(body.get("tools"))
+    want_stream = bool(body.get("stream"))
+
+    async with t.lock:
+        t.calls += 1
+        if is_agent:
+            t.turn += 1
+            if t.turn > C.MAX_TURNS:
+                t.censored = t.censored or "max_turns"
+                t.log({"trial_id": tid, "kind": "cap", "turn": t.turn, "t_recv": t_recv})
+                if t.turn > C.MAX_TURNS + 1:  # harness kept going (e.g. format-error retry)
+                    return JSONResponse({"error": {"message": "turn cap reached",
+                                                   "type": "turn_cap"}}, status_code=400)
+                return _respond(want_stream, t.model.key,
+                                {"role": "assistant", "content": "Turn limit reached. Stopping."},
+                                "stop", {})
+
+        orig_body, orig = body, body.get("messages") or []
+        key = f"{tid}:{t.calls}"
+        cpu().begin(f"{key}:c")
+        c0 = time.time()
+        compress_error = None
+        messages = orig
+        if is_agent:
+            try:
+                body = t.method.prepare_request(body)
+                messages = await asyncio.to_thread(t.method.compress, orig)
+            except Exception as e:  # never let a compressor fault abort the agent
+                compress_error = repr(e)[:1000]
+                body, messages = orig_body, orig
+        c1 = time.time()
+        cpu_c = cpu().end(f"{key}:c")
+        sub_events = t.method.drain_events()
+        if compress_error:
+            sub_events.append({"kind": "compress_error", "t0": c0, "t1": c1, "error": compress_error})
+
+        up = _upstream_body(t, body, messages)
+        cpu().begin(f"{key}:i")
+        i0 = time.time()
+        res = await _stream_upstream(up)
+        i1 = time.time()
+        cpu_i = cpu().end(f"{key}:i")
+
+        changed = len(messages) != len(orig) or any(a is not b for a, b in zip(messages, orig))
+        rec: dict[str, Any] = {
+            "trial_id": tid, "kind": "agent" if is_agent else "aux_call", "turn": t.turn,
+            "method": t.method_name, "t_recv": t_recv,
+            "compress_start": c0, "compress_end": c1, "sub_events": sub_events,
+            "infer_start": i0, "infer_end": i1, "cpu_compress_j": cpu_c, "cpu_infer_j": cpu_i,
+            "n_messages": len(orig), "compressed": changed,
+            "orig_chars": sum(len(M.get_text(m)) for m in orig),
+            "sent_chars": sum(len(M.get_text(m)) for m in messages),
+        }
+        if "error" in res:
+            t.errors += 1
+            body_text = res["error"]["body"]
+            if "context length" in body_text or "maximum context" in body_text:
+                t.censored = t.censored or "context_overflow"
+            rec["error"] = res["error"]
+            t.log(rec)
+            return JSONResponse({"error": {"message": body_text, "type": "upstream_error"}},
+                                status_code=res["error"]["status"])
+
+        msg = res["message"]
+        if is_agent:
+            try:
+                msg = await asyncio.to_thread(t.method.postprocess_message, msg)
+            except Exception as e:
+                rec["postprocess_error"] = repr(e)[:1000]
+        usage = res["usage"]
+        rec.update(first_token=res["first_token"], usage=usage,
+                   finish_reason=res["finish_reason"], reasoning_chars=res["reasoning_chars"],
+                   n_tool_calls=len(msg.get("tool_calls") or []),
+                   tools=[tc["function"]["name"] for tc in msg.get("tool_calls") or []])
+        # outside the measured phases: token count of the uncompressed request
+        rec["orig_prompt_tokens"] = (await _count_prompt_tokens(t, orig_body, orig)
+                                     if changed or body is not orig_body
+                                     else usage.get("prompt_tokens"))
+        t.log(rec)
+
+    return _respond(want_stream, t.model.key, msg, res["finish_reason"], usage)
+
+
+def main() -> None:
+    uvicorn.run(app, host="0.0.0.0", port=C.PROXY_PORT, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

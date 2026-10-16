@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
+
+from ccbench import config as C
+from ccbench.proxy import server as S
+from tests.conftest import make_history
+
+mock = FastAPI()
+SEEN: list[dict] = []
+
+
+@mock.post("/v1/chat/completions")
+async def completions(req: Request):
+    body = await req.json()
+    SEEN.append(body)
+
+    async def gen():
+        def c(delta, fr=None):
+            return "data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": fr}]}) + "\n\n"
+        yield c({"role": "assistant", "content": "Let me "})
+        yield c({"content": "look."})
+        yield c({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                 "function": {"name": "bash", "arguments": '{"command": "ls",'}}]})
+        yield c({"tool_calls": [{"index": 0, "function": {"arguments": ' "context_focus_question": "What files exist?"}'}}]})
+        yield c({}, "tool_calls")
+        yield "data: " + json.dumps({"choices": [], "usage": {"prompt_tokens": 321, "completion_tokens": 9}}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@mock.post("/tokenize")
+async def tokenize(req: Request):
+    return {"count": 999}
+
+
+async def _roundtrip(tmp_path, method: str):
+    SEEN.clear()
+    C.VLLM_URL = "http://mock"
+    S._client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock), base_url="http://mock")
+    proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S.app), base_url="http://proxy")
+    r = await proxy.post("/admin/trials", json={
+        "trial_id": "T1", "method": method, "model": "qwen38-27b",
+        "trial_dir": str(tmp_path / "trial"), "run_dir": str(tmp_path / "run")})
+    assert r.status_code == 200
+    tools = [{"type": "function", "function": {"name": "bash", "parameters": {
+        "type": "object", "properties": {"command": {"type": "string"}}}}}]
+    body = {"model": "qwen38-27b", "stream": True, "messages": make_history(4), "tools": tools,
+            "temperature": 0.0, "max_tokens": 999999}
+    r = await proxy.post("/t/T1/v1/chat/completions", json=body)
+    assert r.status_code == 200
+    chunks = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")]
+    await asyncio.sleep(0.05)
+    summary = (await proxy.post("/admin/trials/T1/finish")).json()
+    log = [json.loads(l) for l in (tmp_path / "trial" / "proxy.jsonl").read_text().splitlines()]
+    return chunks, summary, log
+
+
+async def test_proxy_baseline_roundtrip(tmp_path):
+    chunks, summary, log = await _roundtrip(tmp_path, "baseline")
+    up = SEEN[0]
+    # held-constant settings enforced over OpenCode's request
+    assert up["temperature"] == 0.7 and up["top_k"] == 20 and up["presence_penalty"] == 1.5
+    assert up["chat_template_kwargs"] == {"enable_thinking": False}
+    assert up["max_tokens"] == C.MAX_OUTPUT_TOKENS and up["stream"] is True
+    text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
+    assert text == "Let me look."
+    tcs = [tc for c in chunks if c["choices"] for tc in c["choices"][0]["delta"].get("tool_calls", [])]
+    assert tcs[0]["function"]["name"] == "bash"
+    assert json.loads(tcs[0]["function"]["arguments"])["command"] == "ls"
+    assert chunks[-1]["usage"]["prompt_tokens"] == 321
+    rec = log[0]
+    assert rec["kind"] == "agent" and rec["turn"] == 1
+    assert rec["compress_start"] <= rec["compress_end"] <= rec["infer_start"] <= rec["first_token"] <= rec["infer_end"]
+    assert rec["compressed"] is False and rec["orig_prompt_tokens"] == 321
+    assert summary["turns"] == 1 and summary["accepted"] is True
+
+
+async def test_proxy_swe_pruner_strips_focus_question(tmp_path):
+    chunks, summary, log = await _roundtrip(tmp_path, "swe_pruner")
+    assert "context_focus_question" in SEEN[0]["tools"][0]["function"]["parameters"]["properties"]
+    tcs = [tc for c in chunks if c["choices"] for tc in c["choices"][0]["delta"].get("tool_calls", [])]
+    assert json.loads(tcs[0]["function"]["arguments"]) == {"command": "ls"}
+    assert summary["method_stats"]["focus_questions"] == 1
+
+
+async def test_turn_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "MAX_TURNS", 0)
+    chunks, summary, log = await _roundtrip(tmp_path, "baseline")
+    assert summary["censored"] == "max_turns" and SEEN == []
+
+
+async def test_compressor_fault_falls_back_and_is_logged(tmp_path, monkeypatch):
+    from ccbench.proxy.methods.obs_masking import ObservationMasking
+
+    def boom(self, messages):
+        raise RuntimeError("compressor died")
+
+    monkeypatch.setattr(ObservationMasking, "compress", boom)
+    chunks, summary, log = await _roundtrip(tmp_path, "obs_masking")
+    assert any(c["choices"] for c in chunks)  # agent still got an answer
+    errs = [e for e in log[0]["sub_events"] if e["kind"] == "compress_error"]
+    assert errs and "compressor died" in errs[0]["error"]
+    assert SEEN[0]["messages"] == make_history(4)
