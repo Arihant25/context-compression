@@ -5,7 +5,7 @@ if curl -sf http://127.0.0.1:8200/now >/dev/null 2>&1; then echo "zeus service a
 VENV="$HOME/ccbench/venv"
 if [ ! -x "$VENV/bin/python" ]; then
   python3 -m venv "$VENV"
-  "$VENV/bin/pip" install -q "zeus==0.16.0" fastapi "uvicorn>=0.30"
+  "$VENV/bin/pip" install -q "zeus @ https://github.com/ml-energy/zeus/archive/42d76acd88627ecd5b1532ed8823506eadc0e5c2.tar.gz" fastapi "uvicorn>=0.30"
 fi
 tmux -L ccbench-zeus kill-server 2>/dev/null || true
 # detach stdio so a non-interactive ssh caller does not wait on tmux's fds

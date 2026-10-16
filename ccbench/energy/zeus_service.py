@@ -9,6 +9,7 @@ Two Zeus instruments run side by side:
     counter, which GB10 exposes) give a per-trial total used as a cross-check.
 
 On GB10 (driver 580) NVML reports the GPU rail only (no module/memory rail).
+Requires Zeus with PR #242 (GB10 power-scope detection), i.e. master @42d76ac.
 
   GET  /now                         {"t": epoch}            clock-offset probe
   POST /energy  {"intervals": [[t0, t1], ...]}  -> per-interval joules (Zeus)
@@ -16,7 +17,7 @@ On GB10 (driver 580) NVML reports the GPU rail only (no module/memory rail).
   POST /window/begin {"key": k}     ZeusMonitor.begin_window
   POST /window/end   {"key": k}     ZeusMonitor.end_window -> joules, seconds
 
-Run (in a venv with zeus==0.16.0, fastapi, uvicorn):
+Run (in a venv with Zeus @42d76ac, fastapi, uvicorn):
   python -m ccbench.energy.zeus_service --port 8200
 """
 
@@ -28,37 +29,6 @@ import time
 
 from pydantic import BaseModel
 
-
-def _patch_zeus_for_gb10() -> None:
-    """Zeus 0.16 treats any C2C-enabled NVIDIA chip as Grace Hopper and reads
-    power with NVML_POWER_SCOPE_MODULE. GB10 is C2C-enabled but only supports
-    NVML_POWER_SCOPE_GPU (module scope returns NOT_SUPPORTED), so Zeus finds no
-    power domain. Fall back to GPU scope when module scope is unsupported.
-    Runs at import so Zeus's spawned polling processes get it too.
-    """
-    import pynvml
-    from zeus.device.gpu import nvidia as zn
-
-    if getattr(zn.NVIDIAGPU.__init__, "_ccbench_patched", False):
-        return
-    orig = zn.NVIDIAGPU.__init__
-
-    def init(self, gpu_index: int, *a, **k) -> None:
-        orig(self, gpu_index, *a, **k)
-        if getattr(self, "_is_grace_hopper", False):
-            m = pynvml.nvmlDeviceGetFieldValues(
-                self.handle, [(pynvml.NVML_FI_DEV_POWER_INSTANT, pynvml.NVML_POWER_SCOPE_MODULE)])[0]
-            if m.nvmlReturn != pynvml.NVML_SUCCESS:
-                self._is_grace_hopper = False
-
-    init._ccbench_patched = True
-    zn.NVIDIAGPU.__init__ = init
-
-
-try:
-    _patch_zeus_for_gb10()
-except ImportError:  # imported without Zeus (e.g. tests on the agent host)
-    pass
 
 PM = None  # zeus.monitor.PowerMonitor
 ZM = None  # zeus.monitor.ZeusMonitor
@@ -137,7 +107,7 @@ def main() -> None:
     a = ap.parse_args()
     PM = PowerMonitor(gpu_indices=[GPU], update_period=a.update_period,
                       max_samples_per_gpu=int(4 * 86400 / a.update_period),
-                      power_domains=["device_instant", "device_average"])
+                      gpu_power_domains=["device_instant", "device_average"])
     ZM = ZeusMonitor(gpu_indices=[GPU], cpu_indices=[], approx_instant_energy=True)
     uvicorn.run(build_app(), host="0.0.0.0", port=a.port, log_level="warning")
 
