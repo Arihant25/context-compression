@@ -157,3 +157,27 @@ async def test_finish_cancels_inflight_generation(tmp_path, monkeypatch):
     log = [json.loads(l) for l in (tmp_path / "t" / "proxy.jsonl").read_text().splitlines()]
     assert log[-1]["aborted"] == "client_disconnected" and log[-1]["infer_end"] >= log[-1]["infer_start"]
     req.cancel()
+
+
+async def test_slow_nonstreaming_gets_whitespace_keepalive(tmp_path, monkeypatch):
+    import ccbench.proxy.server as S4
+
+    orig = S4._stream_upstream
+
+    async def slow(up):
+        await asyncio.sleep(0.35)
+        return await orig(up)
+
+    monkeypatch.setattr(S4, "_stream_upstream", slow)
+    monkeypatch.setattr(S4, "HEARTBEAT_S", 0.1)
+    C.VLLM_URL = "http://mock"
+    S4._client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock), base_url="http://mock")
+    proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S4.app), base_url="http://proxy")
+    await proxy.post("/admin/trials", json={"trial_id": "T4", "method": "baseline", "model": "qwen38-27b",
+                                            "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
+    r = await proxy.post("/t/T4/v1/chat/completions", json={
+        "messages": make_history(2),
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]})
+    assert r.text.startswith("  ")  # keep-alive whitespace came first
+    d = r.json()  # and the body still parses as a normal completion
+    assert d["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "bash"

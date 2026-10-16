@@ -254,13 +254,17 @@ def _sse(model: str, msg: dict, finish_reason: str, usage: dict):
     return gen()
 
 
+def _completion(model: str, msg: dict, finish_reason: str, usage: dict) -> dict:
+    return {"id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "object": "chat.completion",
+            "created": int(time.time()), "model": model,
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+            "usage": usage}
+
+
 def _respond(want_stream: bool, model: str, msg: dict, finish_reason: str, usage: dict):
     if want_stream:
         return StreamingResponse(_sse(model, msg, finish_reason, usage), media_type="text/event-stream")
-    return JSONResponse({"id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "object": "chat.completion",
-                         "created": int(time.time()), "model": model,
-                         "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
-                         "usage": usage})
+    return JSONResponse(_completion(model, msg, finish_reason, usage))
 
 
 async def _count_prompt_tokens(t: Trial, body: dict, messages: list[dict]) -> int | None:
@@ -380,13 +384,30 @@ async def chat(tid: str, req: Request):
     model = t.model.key
 
     if not body.get("stream"):
-        # No disconnect polling here: Starlette's is_disconnected() misreports live
-        # clients once the body is consumed. Work left running by an agent that has
-        # exited is cancelled when the orchestrator finishes the trial.
-        out = await _spawn(t, body, t_recv)
-        if out[0] == "error":
-            return JSONResponse({"error": {"message": out[2], "type": "upstream_error"}}, status_code=out[1])
-        return _respond(False, model, out[1], out[2], out[3])
+        # Non-streaming clients (mini-swe-agent via LiteLLM) get the same treatment:
+        # an idle connection is dropped after ~2 min on the Docker Desktop path, so the
+        # 200 response starts at once and leading whitespace (ignored by JSON parsers)
+        # keeps it alive. Errors are therefore reported in the body, not the status.
+        # Work left running by an agent that has exited is cancelled by _finish.
+        async def gen_json():
+            task = _spawn(t, body, t_recv)
+            try:
+                while True:
+                    done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_S)
+                    if done:
+                        break
+                    yield b" "
+                out = task.result()
+                if out[0] == "error":
+                    payload = {"error": {"message": out[2], "type": "upstream_error", "code": out[1]}}
+                else:
+                    payload = _completion(model, out[1], out[2], out[3])
+                yield json.dumps(payload).encode()
+            finally:
+                if not task.done():
+                    task.cancel()
+
+        return StreamingResponse(gen_json(), media_type="application/json")
 
     async def gen():
         # Respond immediately and keep the stream alive: clients (OpenCode/AI SDK)
