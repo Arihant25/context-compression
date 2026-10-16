@@ -108,3 +108,28 @@ async def test_compressor_fault_falls_back_and_is_logged(tmp_path, monkeypatch):
     errs = [e for e in log[0]["sub_events"] if e["kind"] == "compress_error"]
     assert errs and "compressor died" in errs[0]["error"]
     assert SEEN[0]["messages"] == make_history(4)
+
+
+async def test_slow_generation_streams_keepalives(tmp_path, monkeypatch):
+    import ccbench.proxy.server as S2
+
+    orig = S2._stream_upstream
+
+    async def slow(up):
+        await asyncio.sleep(0.35)
+        return await orig(up)
+
+    monkeypatch.setattr(S2, "_stream_upstream", slow)
+    monkeypatch.setattr(S2, "HEARTBEAT_S", 0.1)
+    C.VLLM_URL = "http://mock"
+    S2._client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock), base_url="http://mock")
+    proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S2.app), base_url="http://proxy")
+    await proxy.post("/admin/trials", json={"trial_id": "T2", "method": "baseline", "model": "qwen38-27b",
+                                            "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
+    r = await proxy.post("/t/T2/v1/chat/completions", json={
+        "stream": True, "messages": make_history(2),
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]})
+    lines = r.text.splitlines()
+    assert sum(1 for l in lines if l.startswith(": keep-alive")) >= 2
+    assert lines.index(next(l for l in lines if l.startswith("data: {"))) > 0  # keep-alives come first
+    assert any('"tool_calls"' in l for l in lines) and lines[-2] == "data: [DONE]"

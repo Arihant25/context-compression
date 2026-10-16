@@ -263,14 +263,15 @@ async def _count_prompt_tokens(t: Trial, body: dict, messages: list[dict]) -> in
         return None
 
 
-@app.post("/t/{tid}/v1/chat/completions")
-async def chat(tid: str, req: Request):
-    t = _trial(tid)
-    body = await req.json()
-    t_recv = time.time()
-    is_agent = bool(body.get("tools"))
-    want_stream = bool(body.get("stream"))
+HEARTBEAT_S = 5.0  # SSE keep-alive interval while compressing/generating
 
+
+async def _handle(t: Trial, body: dict, t_recv: float) -> tuple:
+    """Serve one request. Returns ("ok", msg, finish_reason, usage) or
+    ("error", status, message). Cancelled if the client disconnects, which
+    also aborts the upstream generation (and is logged, so its energy counts)."""
+    tid = t.trial_id
+    is_agent = bool(body.get("tools"))
     async with t.lock:
         t.calls += 1
         if is_agent:
@@ -279,11 +280,8 @@ async def chat(tid: str, req: Request):
                 t.censored = t.censored or "max_turns"
                 t.log({"trial_id": tid, "kind": "cap", "turn": t.turn, "t_recv": t_recv})
                 if t.turn > C.MAX_TURNS + 1:  # harness kept going (e.g. format-error retry)
-                    return JSONResponse({"error": {"message": "turn cap reached",
-                                                   "type": "turn_cap"}}, status_code=400)
-                return _respond(want_stream, t.model.key,
-                                {"role": "assistant", "content": "Turn limit reached. Stopping."},
-                                "stop", {})
+                    return ("error", 400, "turn cap reached")
+                return ("ok", {"role": "assistant", "content": "Turn limit reached. Stopping."}, "stop", {})
 
         orig_body, orig = body, body.get("messages") or []
         key = f"{tid}:{t.calls}"
@@ -304,23 +302,30 @@ async def chat(tid: str, req: Request):
         if compress_error:
             sub_events.append({"kind": "compress_error", "t0": c0, "t1": c1, "error": compress_error})
 
-        up = _upstream_body(t, body, messages)
-        cpu().begin(f"{key}:i")
-        i0 = time.time()
-        res = await _stream_upstream(up)
-        i1 = time.time()
-        cpu_i = cpu().end(f"{key}:i")
-
         changed = len(messages) != len(orig) or any(a is not b for a, b in zip(messages, orig))
         rec: dict[str, Any] = {
             "trial_id": tid, "kind": "agent" if is_agent else "aux_call", "turn": t.turn,
             "method": t.method_name, "t_recv": t_recv,
             "compress_start": c0, "compress_end": c1, "sub_events": sub_events,
-            "infer_start": i0, "infer_end": i1, "cpu_compress_j": cpu_c, "cpu_infer_j": cpu_i,
-            "n_messages": len(orig), "compressed": changed,
+            "cpu_compress_j": cpu_c, "n_messages": len(orig), "compressed": changed,
             "orig_chars": sum(len(M.get_text(m)) for m in orig),
             "sent_chars": sum(len(M.get_text(m)) for m in messages),
         }
+        up = _upstream_body(t, body, messages)
+        cpu().begin(f"{key}:i")
+        i0 = time.time()
+        try:
+            res = await _stream_upstream(up)
+        except asyncio.CancelledError:
+            # client went away mid-generation: vLLM aborts with the closed stream;
+            # keep the record so the partial inference energy is still accounted
+            rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"),
+                       aborted="client_disconnected")
+            t.errors += 1
+            t.log(rec)
+            raise
+        rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"))
+
         if "error" in res:
             t.errors += 1
             body_text = res["error"]["body"]
@@ -328,8 +333,7 @@ async def chat(tid: str, req: Request):
                 t.censored = t.censored or "context_overflow"
             rec["error"] = res["error"]
             t.log(rec)
-            return JSONResponse({"error": {"message": body_text, "type": "upstream_error"}},
-                                status_code=res["error"]["status"])
+            return ("error", res["error"]["status"], body_text)
 
         msg = res["message"]
         if is_agent:
@@ -347,12 +351,51 @@ async def chat(tid: str, req: Request):
                                      if changed or body is not orig_body
                                      else usage.get("prompt_tokens"))
         t.log(rec)
+    return ("ok", msg, res["finish_reason"], usage)
 
-    return _respond(want_stream, t.model.key, msg, res["finish_reason"], usage)
+
+@app.post("/t/{tid}/v1/chat/completions")
+async def chat(tid: str, req: Request):
+    t = _trial(tid)
+    body = await req.json()
+    t_recv = time.time()
+    model = t.model.key
+
+    if not body.get("stream"):
+        out = await _handle(t, body, t_recv)
+        if out[0] == "error":
+            return JSONResponse({"error": {"message": out[2], "type": "upstream_error"}}, status_code=out[1])
+        return _respond(False, model, out[1], out[2], out[3])
+
+    async def gen():
+        # Respond immediately and keep the stream alive: clients (OpenCode/AI SDK)
+        # abort and *retry* a silent stream after ~20 s, which would duplicate
+        # inference. SSE comment lines are ignored by parsers.
+        task = asyncio.create_task(_handle(t, body, t_recv))
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_S)
+                if done:
+                    break
+                yield b": keep-alive\n\n"
+            out = task.result()
+            if out[0] == "error":
+                err = {"error": {"message": out[2], "type": "upstream_error", "code": out[1]}}
+                yield f"data: {json.dumps(err)}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+                return
+            async for chunk in _sse(model, out[1], out[2], out[3]):
+                yield chunk
+        finally:
+            if not task.done():  # client disconnected
+                task.cancel()
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 def main() -> None:
-    uvicorn.run(app, host="0.0.0.0", port=C.PROXY_PORT, log_level="warning")
+    # long keep-alive: agents reuse connections across slow tool executions
+    uvicorn.run(app, host="0.0.0.0", port=C.PROXY_PORT, log_level="warning", timeout_keep_alive=900)
 
 
 if __name__ == "__main__":
