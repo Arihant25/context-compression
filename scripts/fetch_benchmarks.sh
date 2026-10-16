@@ -3,7 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../third_party" 2>/dev/null || { mkdir -p "$(dirname "$0")/../third_party"; cd "$(dirname "$0")/../third_party"; }
 fetch() {  # <dir> <repo> <commit>
-  [ -d "$1/.git" ] || git clone --filter=blob:limit=5m "$2" "$1"
+  # LF endings: task scripts run inside Linux containers
+  [ -d "$1/.git" ] || git -c core.autocrlf=false clone --filter=blob:limit=5m "$2" "$1"
+  git -C "$1" config core.autocrlf false
   git -C "$1" fetch --depth 1 origin "$3" 2>/dev/null || true
   git -C "$1" checkout -q "$3"
   echo "$1 @ $(git -C "$1" rev-parse --short HEAD)"

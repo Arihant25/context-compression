@@ -54,8 +54,8 @@ agent host (x86-64, Docker)                          GPU host (DGX Spark)
 ## Requirements
 
 - **GPU host:** an NVIDIA GPU with Docker, the NVIDIA container toolkit and Python 3, reachable over SSH (`CCBENCH_SPARK_SSH`, default `dgx-spark`).
-  - The Hugging Face cache must contain `nvidia/Qwen3.8-27B-NVFP4`, `nvidia/Gemma-4-26B-A4B-NVFP4`, `ayanami-kitasan/code-pruner`, `Qwen/Qwen2.5-Coder-7B-Instruct`, and `Qwen/Qwen2.5-Coder-0.5B-Instruct`.
-  - vLLM 0.27.1 and the aux-service packages run from the venv `~/ccbench/vllm-venv`; `scripts/spark/vllm-venv-requirements.txt` lists the exact versions and how to recreate it.
+  - The Hugging Face cache must contain `nvidia/Qwen3.8-27B-NVFP4`, `nvidia/Gemma-4-26B-A4B-NVFP4`, `ayanami-kitasan/code-pruner`, `Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int4`, and `Qwen/Qwen2.5-Coder-0.5B-Instruct`.
+  - vLLM 0.27.1 runs from `~/ccbench/vllm-venv` and the compressor service from `~/ccbench/aux-venv`; `scripts/spark/*-requirements.txt` list their exact versions.
 - **Agent host:** Linux x86-64 with Docker and [uv](https://docs.astral.sh/uv/). CPU energy needs readable RAPL counters. The harness also runs on Windows or macOS with Docker Desktop, but without CPU energy.
 
 ## How to run
@@ -110,5 +110,4 @@ In OpenCode, its own auto-compaction and tool-output pruning are disabled, as ar
 - **Trajectory Reduction** uses the target model as its reflection LLM, at temperature 0, and drops any truncated reduction. The reduced step text is placed in the step's tool result, which keeps chat templates valid.
 - **SWE-Pruner** adds its `context_focus_question` argument and its bash usage guide to the `bash` tool and to OpenCode's `read` tool. The argument is stripped before the tool runs and shown to the model in later turns.
 - **Envelope handling:** mini-swe-agent wraps command output in JSON. Line-based compressors see the raw output, and their result is put back in the same envelope.
-- **LongCodeZip** uses the full-precision `Qwen2.5-Coder-7B-Instruct` scorer rather than its GPTQ default, because GPTQ kernels are not available on aarch64.
 - **ztk** has no OpenCode integration, so a minimal bridge plugin calls ztk's own rewrite hook. **lowfat** and **tokf** fall back to `cargo install` on images with glibc older than 2.39.

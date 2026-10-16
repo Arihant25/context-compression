@@ -47,7 +47,8 @@ def _load_lcz():
         from longcodezip import LongCodeZip
 
         _models["lcz"] = LongCodeZip(
-            model_name=os.environ.get("LCZ_MODEL", "Qwen/Qwen2.5-Coder-7B-Instruct"))
+            # LongCodeZip's default scorer (GPTQ via gptqmodel Marlin kernels)
+            model_name=os.environ.get("LCZ_MODEL", "Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int4"))
     return _models["lcz"]
 
 

@@ -187,6 +187,6 @@ LONGCODEZIP = {
     "rate": 0.5,
     "min_tokens": 500,  # only compress code-bearing outputs at least this long
     "tools": ("read", "bash"),
-    "scorer": "Qwen/Qwen2.5-Coder-7B-Instruct",
+    "scorer": "Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int4",  # LongCodeZip default
 }
 TACO = {"uncovered_threshold": 3000, "task_category": "general"}
