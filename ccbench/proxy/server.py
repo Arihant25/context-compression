@@ -380,15 +380,10 @@ async def chat(tid: str, req: Request):
     model = t.model.key
 
     if not body.get("stream"):
-        task = _spawn(t, body, t_recv)
-        while True:  # also notice a non-streaming client going away
-            done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_S)
-            if done:
-                break
-            if await req.is_disconnected():
-                task.cancel()
-                return JSONResponse({"error": {"message": "client disconnected"}}, status_code=499)
-        out = task.result()
+        # No disconnect polling here: Starlette's is_disconnected() misreports live
+        # clients once the body is consumed. Work left running by an agent that has
+        # exited is cancelled when the orchestrator finishes the trial.
+        out = await _spawn(t, body, t_recv)
         if out[0] == "error":
             return JSONResponse({"error": {"message": out[2], "type": "upstream_error"}}, status_code=out[1])
         return _respond(False, model, out[1], out[2], out[3])
