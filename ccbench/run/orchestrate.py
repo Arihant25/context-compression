@@ -127,7 +127,8 @@ class Tunnel:
             fwd += ["-L", f"{httpx.URL(local).port}:127.0.0.1:{remote}"]
         self.proc = subprocess.Popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
                                       "-o", "ExitOnForwardFailure=yes", *fwd, C.SPARK_SSH],
-                                     stdin=subprocess.DEVNULL)
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)  # must not hold the caller's pipes
         for _ in range(30):
             if _up(f"{C.ZEUS_URL}/now"):
                 return
