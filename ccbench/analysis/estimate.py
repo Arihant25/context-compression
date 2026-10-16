@@ -78,6 +78,8 @@ def report(run_dir: Path) -> str:
     results, events = load(run_dir)
     p = project(results, events)
     pilot_wall = sum(r["wall_s"] for r in results)
+    agent_only = project([{**r, "wall_s": r["agent_window_s"]} for r in results], events)
+    overhead = [r["wall_s"] - r["agent_window_s"] for r in results]
     censored = [r for r in results if r.get("censored")]
     lines = [
         f"# Pilot time estimate ({run_dir.name})",
@@ -89,9 +91,14 @@ def report(run_dir: Path) -> str:
         f"- Full design: {p['trials_full']:,} trials "
         f"({C.TASKS_PER_BENCHMARK} tasks x {C.REPLICATIONS} reps per cell, {C.COOLDOWN_S} s cooldown each)",
         "",
-        "| Projection | Full experiment wall-clock |",
-        "|---|---|",
-        *[f"| {k} | {hours(v)} |" for k, v in p["totals_s"].items()],
+        "| Projection | Full experiment wall-clock | Agent time only |",
+        "|---|---|---|",
+        *[f"| {k} | {hours(v)} | {hours(agent_only['totals_s'][k])} |" for k, v in p["totals_s"].items()],
+        "",
+        "Agent time is the measured window (first to last model call). The difference is harness",
+        "overhead: container start, agent install and verification. It is dominated by downloads",
+        "in the task images and test scripts, so it depends on the host's network"
+        + (f" (pilot median {statistics.median(overhead) / 60:.1f} min per trial)." if overhead else "."),
         "",
     ]
     if p["missing_cells"]:
