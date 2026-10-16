@@ -133,3 +133,27 @@ async def test_slow_generation_streams_keepalives(tmp_path, monkeypatch):
     assert sum(1 for l in lines if l.startswith(": keep-alive")) >= 2
     assert lines.index(next(l for l in lines if l.startswith("data: {"))) > 0  # keep-alives come first
     assert any('"tool_calls"' in l for l in lines) and lines[-2] == "data: [DONE]"
+
+
+async def test_finish_cancels_inflight_generation(tmp_path, monkeypatch):
+    import time as _time
+
+    import ccbench.proxy.server as S3
+
+    async def hang(up):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(S3, "_stream_upstream", hang)
+    proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S3.app), base_url="http://proxy")
+    await proxy.post("/admin/trials", json={"trial_id": "T3", "method": "baseline", "model": "qwen38-27b",
+                                            "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
+    req = asyncio.create_task(proxy.post("/t/T3/v1/chat/completions", json={
+        "messages": make_history(2),
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]}))
+    await asyncio.sleep(0.2)
+    t0 = _time.time()
+    summary = (await proxy.post("/admin/trials/T3/finish", params={"accept": "false"})).json()
+    assert _time.time() - t0 < 5 and summary["accepted"] is False
+    log = [json.loads(l) for l in (tmp_path / "t" / "proxy.jsonl").read_text().splitlines()]
+    assert log[-1]["aborted"] == "client_disconnected" and log[-1]["infer_end"] >= log[-1]["infer_start"]
+    req.cancel()

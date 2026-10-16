@@ -69,6 +69,7 @@ class Trial:
     censored: str | None = None
     errors: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    inflight: set = field(default_factory=set)  # running _handle tasks
 
     @property
     def log_path(self) -> Path:
@@ -94,8 +95,8 @@ async def health() -> dict:
 async def register(req: Request) -> dict:
     b = await req.json()
     tid, method_name, model_key = b["trial_id"], b["method"], b["model"]
-    if tid in TRIALS:
-        raise HTTPException(409, f"trial {tid} already registered")
+    if tid in TRIALS:  # stale registration from an interrupted attempt: discard it
+        await _finish(tid, accept=False)
     trial_dir, run_dir = Path(b["trial_dir"]), Path(b["run_dir"])
     trial_dir.mkdir(parents=True, exist_ok=True)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -111,10 +112,20 @@ async def register(req: Request) -> dict:
 
 @app.post("/admin/trials/{tid}/finish")
 async def finish(tid: str, accept: bool = True) -> dict:
-    t = TRIALS.get(tid)
-    if t is None:
+    if tid not in TRIALS:
         raise HTTPException(404, f"unknown trial {tid}")
-    async with t.lock:  # waits for any in-flight request (and its log write)
+    return await _finish(tid, accept)
+
+
+async def _finish(tid: str, accept: bool) -> dict:
+    t = TRIALS[tid]
+    # The agent has exited: abort anything it left running (e.g. a runaway
+    # generation from a killed client) instead of waiting on it.
+    for task in list(t.inflight):
+        task.cancel()
+    if t.inflight:
+        await asyncio.wait(t.inflight, timeout=60)
+    async with t.lock:
         TRIALS.pop(tid, None)
         summary = await asyncio.to_thread(t.method.finish, accept)
     out = {"trial_id": tid, "method": t.method_name, "turns": t.turn, "calls": t.calls,
@@ -354,6 +365,13 @@ async def _handle(t: Trial, body: dict, t_recv: float) -> tuple:
     return ("ok", msg, res["finish_reason"], usage)
 
 
+def _spawn(t: Trial, body: dict, t_recv: float) -> asyncio.Task:
+    task = asyncio.create_task(_handle(t, body, t_recv))
+    t.inflight.add(task)
+    task.add_done_callback(t.inflight.discard)
+    return task
+
+
 @app.post("/t/{tid}/v1/chat/completions")
 async def chat(tid: str, req: Request):
     t = _trial(tid)
@@ -362,7 +380,15 @@ async def chat(tid: str, req: Request):
     model = t.model.key
 
     if not body.get("stream"):
-        out = await _handle(t, body, t_recv)
+        task = _spawn(t, body, t_recv)
+        while True:  # also notice a non-streaming client going away
+            done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_S)
+            if done:
+                break
+            if await req.is_disconnected():
+                task.cancel()
+                return JSONResponse({"error": {"message": "client disconnected"}}, status_code=499)
+        out = task.result()
         if out[0] == "error":
             return JSONResponse({"error": {"message": out[2], "type": "upstream_error"}}, status_code=out[1])
         return _respond(False, model, out[1], out[2], out[3])
@@ -371,7 +397,7 @@ async def chat(tid: str, req: Request):
         # Respond immediately and keep the stream alive: clients (OpenCode/AI SDK)
         # abort and *retry* a silent stream after ~20 s, which would duplicate
         # inference. SSE comment lines are ignored by parsers.
-        task = asyncio.create_task(_handle(t, body, t_recv))
+        task = _spawn(t, body, t_recv)
         try:
             while True:
                 done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_S)

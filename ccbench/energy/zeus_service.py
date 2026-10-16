@@ -81,7 +81,7 @@ def build_app():
     @app.post("/window/begin")
     def begin(req: Key) -> dict:
         with LOCK:
-            ZM.begin_window(req.key, sync_execution=False)
+            ZM.begin_window(req.key, sync_execution=False, restart=True)  # reused trial id after a retry
         return {"ok": True, "t": time.time()}
 
     @app.post("/window/end")
