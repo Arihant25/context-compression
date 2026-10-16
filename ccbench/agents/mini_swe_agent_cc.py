@@ -35,6 +35,7 @@ class MiniSweAgentCC(MiniSweAgent):
         url = f"{proxy_base.rstrip('/')}/t/{trial_id}/v1"
         kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}),
                                "OPENAI_BASE_URL": url, "OPENAI_API_BASE": url,
-                               "MSWEA_API_KEY": "ccbench"}
+                               # LiteLLM's openai provider reads OPENAI_API_KEY, not MSWEA_API_KEY
+                               "MSWEA_API_KEY": "ccbench", "OPENAI_API_KEY": "ccbench"}
         kwargs["config"] = {"agent": {"step_limit": MAX_TURNS, "cost_limit": 0}}
         super().__init__(*args, **kwargs)
