@@ -297,6 +297,24 @@ class RunLog:
             f.write(json.dumps({"t": time.time(), "kind": kind, **kw}) + "\n")
 
 
+def tool_error_stats(harbor_dir: Path) -> dict | None:
+    """Share of OpenCode tool calls that ended in error. A broken tool integration
+    (e.g. a plugin crashing on every bash call) looks like a normal trial otherwise."""
+    logs = list(harbor_dir.rglob("opencode.txt"))
+    if not logs:
+        return None
+    n = err = 0
+    for line in logs[0].read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            part = (json.loads(line).get("part") or {})
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if part.get("type") == "tool":
+            n += 1
+            err += (part.get("state") or {}).get("status") == "error"
+    return {"tool_calls": n, "tool_errors": err, "error_rate": err / n if n else None}
+
+
 def harbor_trial_result(harbor_dir: Path) -> dict:
     """The trial-level result.json Harbor wrote (the one with agent/verifier info)."""
     found: dict = {}
@@ -422,12 +440,17 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
         "wall_s": t_end - t_start, "agent_window_s": win[1] - win[0],
         "clock_offset_s": off, "clock_drift_s": end_offset - offset,
         "zeus_trial_window": zeus_window,
+        "agent_tool_errors": tool_error_stats(trial_dir / "harbor"),
         "verifier_rewards": (hr.get("verifier_result") or {}).get("rewards"),
         "harbor_timing": {k: hr.get(k) for k in
                           ("environment_setup", "agent_setup", "agent_execution", "verifier")},
         "proxy": summary, "metrics": metrics,
     }
     (trial_dir / "result.json").write_text(json.dumps(result, indent=2))
+    te = result["agent_tool_errors"]
+    if te and te["tool_calls"] >= 5 and (te["error_rate"] or 0) > 0.5:
+        print(f"    WARNING tool errors {te['tool_errors']}/{te['tool_calls']} - check the integration", flush=True)
+        log.event("tool_error_warning", trial_id=t.id, **te)
     log.event("trial_done", trial_id=t.id, wall_s=result["wall_s"], reward=reward,
               censored=censored, turns=metrics["turns"])
     return result
