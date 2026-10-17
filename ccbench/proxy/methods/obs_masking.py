@@ -31,6 +31,6 @@ class ObservationMasking(Method):
         for st in steps[: len(steps) - self.window]:
             for k in st.indices[1:]:  # tool results of the step
                 text = M.get_text(messages[k])
-                n = text.count("\n") + 1 if text else 0
+                n = text.count("\n")  # as SWE-agent's LastNObservations
                 out[k] = M.set_text(messages[k], PLACEHOLDER.format(n=n))
         return out

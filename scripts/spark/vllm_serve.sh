@@ -4,6 +4,7 @@
 # usage: vllm_serve.sh <served-name> <hf-id> <max-model-len> <gpu-mem-util> [extra vllm args...]
 set -euo pipefail
 NAME=$1 HF_ID=$2 MAXLEN=$3 MEM=$4; shift 4
+cd "$HOME"  # relative paths in vLLM args (e.g. --chat-template) resolve from here
 VENV="$HOME/ccbench/vllm-venv"
 LOG="$HOME/ccbench/vllm-$NAME.log"
 tmux -L ccbench-vllm kill-server 2>/dev/null || true

@@ -14,8 +14,9 @@ Caveats recorded for the paper:
   * ztk ships no OpenCode integration; ``ztk`` uses a minimal bridge plugin
     calling ztk's own ``rewrite`` hook (the same entry point as its Claude
     Code hook).
-  * LeanCTX's shell aliases reach OpenCode's bash tool through BASH_ENV, as
-    its README describes for OpenCode.
+  * LeanCTX's shell hook reaches OpenCode's bash tool through BASH_ENV -> its own
+    env.sh (its documented container route), with alias expansion, LEAN_CTX_AGENT=1
+    and compress mode; its default track mode only records statistics.
   * tokenjuice runs with TOKENJUICE_STATS=0 (see TOOL_ENV).
 """
 
@@ -60,7 +61,16 @@ rtk --version && test -f "$HOME/.config/opencode/plugins/rtk.ts"
 install -m755 "$(find "$T" -type f -name lean-ctx | head -1)" "$BIN/lean-ctx"
 lean-ctx init --agent opencode </dev/null
 lean-ctx init --global </dev/null || true
-printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > /tmp/ccbench_bash_env
+LC_ENV="$(ls "$HOME"/.config/lean-ctx/env.sh 2>/dev/null || find "$HOME" -path '*lean-ctx*' -name env.sh 2>/dev/null | head -1)"
+test -n "$LC_ENV"
+cat > /tmp/ccbench_bash_env <<EOF
+export LEAN_CTX_AGENT=1
+shopt -s expand_aliases
+. "$LC_ENV"
+lean-ctx-mode compress >/dev/null 2>&1
+EOF
+# self-check: in a non-interactive shell, git must route through lean-ctx's compressor
+BASH_ENV=/tmp/ccbench_bash_env bash -c 'alias git' | grep -q lean_ctx_compress
 grep -q lean-ctx "$HOME/.config/opencode/opencode.json"* && lean-ctx --version
 ''',
     "tokenjuice": _PRE + r'''npm install -g tokenjuice@0.8.5

@@ -56,6 +56,7 @@ MODELS: dict[str, ModelSpec] = {
             "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
             # text-only agents: do not reserve vision-encoder memory
             "--limit-mm-per-prompt", '{"image": 0, "video": 0}',
+            "--enable-prompt-tokens-details",  # cached (prefix-hit) prompt tokens in usage
         ),
         # Qwen3.8 model card, "Instruct (or non-thinking) mode".
         sampling={"temperature": 0.7, "top_p": 0.8, "top_k": 20,
@@ -70,6 +71,10 @@ MODELS: dict[str, ModelSpec] = {
             "--enable-auto-tool-choice", "--tool-call-parser", "gemma4",
             # text-only agents: do not reserve vision-encoder memory
             "--limit-mm-per-prompt", '{"image": 0, "video": 0}',
+            "--enable-prompt-tokens-details",  # cached (prefix-hit) prompt tokens in usage
+            # Google's template (2026-07-15) + patch keeping thinking off after tool
+            # responses; path relative to the Spark home (vllm_serve.sh runs from $HOME)
+            "--chat-template", "ccbench/repo/scripts/spark/gemma4_chat_template.jinja",
         ),
         # Gemma 4 model card recommended sampling.
         sampling={"temperature": 1.0, "top_p": 0.95, "top_k": 64},

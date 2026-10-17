@@ -68,8 +68,11 @@ class Trial:
     calls: int = 0
     censored: str | None = None
     errors: int = 0
+    transport_errors: int = 0  # proxy <-> vLLM failures (infrastructure, not agent behaviour)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     inflight: set = field(default_factory=set)  # running _handle tasks
+    gap_open: bool = False  # a CPU window is open between a response and the next request
+    cpu_gap_j: float | None = None
 
     @property
     def log_path(self) -> Path:
@@ -127,9 +130,13 @@ async def _finish(tid: str, accept: bool) -> dict:
         await asyncio.wait(t.inflight, timeout=60)
     async with t.lock:
         TRIALS.pop(tid, None)
+        if t.gap_open:  # the trailing gap is setup/verification time, not agent time
+            cpu().end(f"{tid}:gap")
+            t.gap_open = False
         summary = await asyncio.to_thread(t.method.finish, accept)
     out = {"trial_id": tid, "method": t.method_name, "turns": t.turn, "calls": t.calls,
-           "censored": t.censored, "errors": t.errors, "accepted": accept,
+           "censored": t.censored, "errors": t.errors, "transport_errors": t.transport_errors,
+           "accepted": accept, "cpu_gap_j": round(t.cpu_gap_j, 3) if t.cpu_gap_j is not None else None,
            "cpu_trial_j": cpu().end(f"{tid}:trial"), "method_stats": summary}
     (t.trial_dir / "proxy_summary.json").write_text(json.dumps(out, indent=2))
     return out
@@ -151,8 +158,13 @@ async def models(tid: str) -> dict:
     return {"object": "list", "data": [{"id": t.model.key, "object": "model", "owned_by": "ccbench"}]}
 
 
+# Request fields forwarded from the agent; everything else (sampling knobs, penalties,
+# seeds, logprobs, ...) is dropped so both harnesses get exactly the held-constant settings.
+FORWARDED_FIELDS = ("tools", "tool_choice", "parallel_tool_calls", "stop", "response_format")
+
+
 def _upstream_body(t: Trial, body: dict, messages: list[dict]) -> dict:
-    up = {k: v for k, v in body.items() if k not in ("max_completion_tokens", "stream_options")}
+    up = {k: body[k] for k in FORWARDED_FIELDS if k in body}
     requested = body.get("max_tokens") or body.get("max_completion_tokens") or C.MAX_OUTPUT_TOKENS
     up.update(
         model=t.model.key,
@@ -281,6 +293,20 @@ async def _count_prompt_tokens(t: Trial, body: dict, messages: list[dict]) -> in
 HEARTBEAT_S = 5.0  # SSE keep-alive interval while compressing/generating
 
 
+def _gap_close(t: Trial) -> None:
+    if t.gap_open:
+        j = cpu().end(f"{t.trial_id}:gap")
+        if j is not None:
+            t.cpu_gap_j = (t.cpu_gap_j or 0.0) + j
+        t.gap_open = False
+
+
+def _gap_open(t: Trial) -> None:
+    if cpu().enabled and not t.gap_open:
+        cpu().begin(f"{t.trial_id}:gap")
+        t.gap_open = True
+
+
 async def _handle(t: Trial, body: dict, t_recv: float) -> tuple:
     """Serve one request. Returns ("ok", msg, finish_reason, usage) or
     ("error", status, message). Cancelled if the client disconnects, which
@@ -288,6 +314,15 @@ async def _handle(t: Trial, body: dict, t_recv: float) -> tuple:
     tid = t.trial_id
     is_agent = bool(body.get("tools"))
     async with t.lock:
+        _gap_close(t)
+        try:
+            return await _handle_locked(t, body, t_recv, tid, is_agent)
+        finally:
+            _gap_open(t)
+
+
+async def _handle_locked(t: Trial, body: dict, t_recv: float, tid: str, is_agent: bool) -> tuple:
+    if True:
         t.calls += 1
         if is_agent:
             t.turn += 1
@@ -331,6 +366,17 @@ async def _handle(t: Trial, body: dict, t_recv: float) -> tuple:
         i0 = time.time()
         try:
             res = await _stream_upstream(up)
+        except (httpx.HTTPError, OSError) as e:
+            # vLLM unreachable or the stream broke (e.g. tunnel drop): log it so the
+            # partial inference is accounted, and give the turn back to the agent.
+            rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"),
+                       error={"status": 502, "body": f"upstream transport error: {e!r}"[:2000]})
+            t.errors += 1
+            t.transport_errors += 1
+            if is_agent:
+                t.turn -= 1
+            t.log(rec)
+            return ("error", 502, f"upstream transport error: {e!r}")
         except asyncio.CancelledError:
             # client went away mid-generation: vLLM aborts with the closed stream;
             # keep the record so the partial inference energy is still accounted
@@ -389,8 +435,16 @@ async def chat(tid: str, req: Request):
         # 200 response starts at once and leading whitespace (ignored by JSON parsers)
         # keeps it alive. Errors are therefore reported in the body, not the status.
         # Work left running by an agent that has exited is cancelled by _finish.
+        task = _spawn(t, body, t_recv)
+        done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_S)
+        if done:  # fast path (incl. immediate errors such as context overflow): real status code
+            out = task.result()
+            if out[0] == "error":
+                return JSONResponse({"error": {"message": out[2], "type": "upstream_error"}},
+                                    status_code=out[1])
+            return _respond(False, model, out[1], out[2], out[3])
+
         async def gen_json():
-            task = _spawn(t, body, t_recv)
             try:
                 while True:
                     done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_S)

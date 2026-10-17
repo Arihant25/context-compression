@@ -104,6 +104,14 @@ def summarise_trial(records: list[dict], gpu_energy: EnergyFn, window: Interval,
         "ttft_median_s": statistics.median(ttfts) if ttfts else None,
         "ttft_mean_s": statistics.fmean(ttfts) if ttfts else None,
         "errors": sum(1 for r in records if "error" in r),
+        # QA: thinking must stay off; runaway generations hit the output cap
+        "reasoning_chars": sum(r.get("reasoning_chars") or 0 for r in calls),
+        "reasoning_turns": sum(1 for r in calls if (r.get("reasoning_chars") or 0) > 0),
+        "length_cutoffs": sum(1 for r in calls if r.get("finish_reason") == "length"),
+        # prefix-cache hits (vLLM --enable-prompt-tokens-details)
+        "cached_input_tokens": sum(((r["usage"] or {}).get("prompt_tokens_details") or {})
+                                   .get("cached_tokens") or 0 for r in calls),
+        "transport_errors": sum(1 for r in records if "transport error" in str(r.get("error", ""))),
     }
     # Paper: compression ratio = T_in / T_comp (uncompressed / compressed input tokens)
     out["compression_ratio"] = (out["orig_input_tokens"] / out["input_tokens"]

@@ -8,6 +8,7 @@ aux service on the Spark. No target-model call is made.
 
 from __future__ import annotations
 
+import re
 from pathlib import PurePosixPath
 
 from ccbench.config import LONGCODEZIP as CFG
@@ -32,6 +33,48 @@ def guess_language(tool: str, args: dict) -> str:
     return _EXT_LANG.get(PurePosixPath(str(path)).suffix.lower(), "python")
 
 
+_NUMBERED = re.compile(r"^(\d+): ?(.*)$")
+
+
+def split_numbered(text: str) -> tuple[str, list[str], list[str], str] | None:
+    """OpenCode's read tool returns ``<path>..<content>`` with ``N: `` before every
+    line. LongCodeZip's function splitter anchors at line start, so it must see bare
+    code. Returns (head, numbers, code_lines, tail) or None if not in that format."""
+    lines = text.split("\n")
+    try:
+        start = lines.index("<content>") + 1
+    except ValueError:
+        return None
+    end = start
+    nums, code = [], []
+    while end < len(lines):
+        m = _NUMBERED.match(lines[end])
+        if not m:
+            break
+        nums.append(m.group(1))
+        code.append(m.group(2))
+        end += 1
+    if len(code) < 2:
+        return None
+    return "\n".join(lines[:start]), nums, code, "\n".join(lines[end:])
+
+
+def renumber(compressed: str, nums: list[str], code: list[str]) -> list[str]:
+    """Give kept lines back their original numbers (matched in order); lines that are
+    not original code (LongCodeZip's elision markers) stay unnumbered."""
+    out, j = [], 0
+    for line in compressed.split("\n"):
+        k = j
+        while k < len(code) and code[k] != line:
+            k += 1
+        if k < len(code):
+            out.append(f"{nums[k]}: {line}")
+            j = k + 1
+        else:
+            out.append(line)
+    return out
+
+
 class LongCodeZip(ObservationCompressor):
     name = "longcodezip"
 
@@ -41,10 +84,18 @@ class LongCodeZip(ObservationCompressor):
     def compress_one(self, r: M.ToolResult, messages: list[dict]) -> str | None:
         if r.tool not in CFG["tools"] or M.count_tokens(r.text) < CFG["min_tokens"]:
             return None
+        parts = split_numbered(r.text)
+        code = "\n".join(parts[2]) if parts else r.text
         res = self.aux(
             "/longcodezip/compress",
-            {"code": r.text, "query": self.query, "rate": CFG["rate"],
+            {"code": code, "query": self.query, "rate": CFG["rate"],
              "language": guess_language(r.tool, r.args)},
             kind="lcz",
         )
-        return res.get("compressed_code") or None
+        out = res.get("compressed_code")
+        if not out:
+            return None
+        if parts:
+            head, nums, lines, tail = parts
+            return "\n".join([head, *renumber(out, nums, lines), tail])
+        return out

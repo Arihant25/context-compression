@@ -181,3 +181,38 @@ async def test_slow_nonstreaming_gets_whitespace_keepalive(tmp_path, monkeypatch
     assert r.text.startswith("  ")  # keep-alive whitespace came first
     d = r.json()  # and the body still parses as a normal completion
     assert d["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "bash"
+
+
+async def test_transport_error_is_logged_and_turn_not_consumed(tmp_path, monkeypatch):
+    import ccbench.proxy.server as S5
+
+    async def broken(up):
+        raise httpx.ReadError("tunnel dropped")
+
+    monkeypatch.setattr(S5, "_stream_upstream", broken)
+    proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S5.app), base_url="http://proxy")
+    await proxy.post("/admin/trials", json={"trial_id": "T5", "method": "baseline", "model": "qwen38-27b",
+                                            "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
+    tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+    r = await proxy.post("/t/T5/v1/chat/completions", json={"messages": make_history(2), "tools": tools})
+    assert r.status_code == 502
+    s = (await proxy.post("/admin/trials/T5/finish")).json()
+    assert s["turns"] == 0 and s["transport_errors"] == 1
+    rec = json.loads((tmp_path / "t" / "proxy.jsonl").read_text().splitlines()[0])
+    assert "transport error" in rec["error"]["body"] and rec["infer_end"] >= rec["infer_start"]
+
+
+async def test_only_allowlisted_fields_reach_vllm(tmp_path):
+    SEEN.clear()
+    C.VLLM_URL = "http://mock"
+    S._client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock), base_url="http://mock")
+    proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S.app), base_url="http://proxy")
+    await proxy.post("/admin/trials", json={"trial_id": "T6", "method": "baseline", "model": "gemma4-26b-a4b",
+                                            "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
+    tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+    await proxy.post("/t/T6/v1/chat/completions", json={
+        "messages": make_history(2), "tools": tools, "frequency_penalty": 2.0, "seed": 7,
+        "top_p": 0.1, "logprobs": True})
+    up = SEEN[0]
+    assert "frequency_penalty" not in up and "seed" not in up and "logprobs" not in up
+    assert up["top_p"] == 0.95 and up["top_k"] == 64 and up["tools"] == tools

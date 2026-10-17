@@ -371,8 +371,9 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
     cpu_idle_j = cpu.end("idle")
     offset = clock_offset()
     now = time.time()
-    idle_tl = zeus_timeline(now - IDLE_WINDOW_S, now, offset)["device_instant"]
-    idle_w = sorted(p for _, p in idle_tl)[len(idle_tl) // 2] if idle_tl else None
+    # Zeus integrates the window (change-only samples; edges extended), so a flat idle
+    # window with no new readings still yields a time-weighted mean power.
+    idle_w = zeus_energy_fn(offset)([(now - IDLE_WINDOW_S, now)])[0] / IDLE_WINDOW_S
     cpu_idle_w = cpu_idle_j / IDLE_WINDOW_S if cpu_idle_j is not None else None
 
     reset_prefix_cache()
@@ -382,7 +383,7 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
         "meta": {"harness": t.harness, "benchmark": t.benchmark, "task": t.task, "rep": t.rep,
                  "terminal_tool": t.condition.terminal_tool},
     }).raise_for_status()
-    httpx.post(f"{C.ZEUS_URL}/window/begin", json={"key": t.id}, timeout=30)
+    httpx.post(f"{C.ZEUS_URL}/window/begin", json={"key": t.id}, timeout=30).raise_for_status()
 
     cmd = harbor_cmd(t, trial_dir, prebake.prepared_task_dir(t.benchmark, t.task))
     (trial_dir / "harbor_cmd.txt").write_text(shlex.join(cmd))
@@ -447,6 +448,10 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
         "proxy": summary, "metrics": metrics,
     }
     (trial_dir / "result.json").write_text(json.dumps(result, indent=2))
+    m = result["metrics"]
+    if m["reasoning_turns"]:
+        print(f"    WARNING reasoning on {m['reasoning_turns']} turns ({m['reasoning_chars']} chars)", flush=True)
+        log.event("reasoning_warning", trial_id=t.id, turns=m["reasoning_turns"], chars=m["reasoning_chars"])
     te = result["agent_tool_errors"]
     if te and te["tool_calls"] >= 5 and (te["error_rate"] or 0) > 0.5:
         print(f"    WARNING tool errors {te['tool_errors']}/{te['tool_calls']} - check the integration", flush=True)
@@ -454,6 +459,18 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
     log.event("trial_done", trial_id=t.id, wall_s=result["wall_s"], reward=reward,
               censored=censored, turns=metrics["turns"])
     return result
+
+
+def invalidate(run_dir: Path, trial_id: str, reason: str, log: "RunLog | None" = None) -> None:
+    """Move a completed trial to attempts/ so it is re-run, and record why. Used when a
+    harness defect discovered after the fact affected the trial (never for agent outcomes)."""
+    src = run_dir / "trials" / trial_id
+    if not src.exists():
+        raise SystemExit(f"no such trial: {src}")
+    dst = run_dir / "attempts" / f"{trial_id}__invalidated_{int(time.time())}"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    (log or RunLog(run_dir)).event("trial_invalidated", trial_id=trial_id, reason=reason, moved_to=dst.name)
 
 
 def start_proxy(run_dir: Path) -> tuple[subprocess.Popen | None, str]:
@@ -559,6 +576,11 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("setup").set_defaults(fn=cmd_setup)
+    inv = sub.add_parser("invalidate", help="re-run trials affected by a harness defect")
+    inv.add_argument("--run-name", required=True)
+    inv.add_argument("--reason", required=True)
+    inv.add_argument("trial_ids", nargs="+")
+    inv.set_defaults(fn=lambda a: [invalidate(C.RUNS_DIR / a.run_name, tid, a.reason) for tid in a.trial_ids])
     r = sub.add_parser("run")
     r.add_argument("--plan", choices=["pilot", "main"], default="pilot")
     r.add_argument("--run-name", default=None)

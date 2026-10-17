@@ -16,6 +16,8 @@ Differences from the artifact, forced by running behind OpenCode:
 
 from __future__ import annotations
 
+import re
+
 from ccbench.config import TRAJECTORY_REDUCTION as CFG
 from ccbench.proxy import messages as M
 from ccbench.proxy.methods.base import Method
@@ -44,6 +46,7 @@ You should only process the text within the <step> tag with the given id. STOP O
 """.strip()
 
 REMINDER = "(System reminder: compressed for better efficiency)"
+_CALL_RE = re.compile(r'<call tool="[^"]*">.*?</call>', re.S)
 
 
 class TrajectoryReduction(Method):
@@ -54,7 +57,7 @@ class TrajectoryReduction(Method):
         self.analyzed: set[str] = set()
         self.reduced: dict[str, str] = {}  # step key -> reduced step text
         self.stats = {"analysis_count": 0, "erase_count": 0, "erase_in_tokens": 0, "erase_out_tokens": 0,
-                      "rejected_truncated": 0}
+                      "rejected_truncated": 0, "reflect_errors": 0}
 
     # -- the reflection step -------------------------------------------------
     def _maybe_reduce(self, messages: list[dict]) -> None:
@@ -83,18 +86,23 @@ class TrajectoryReduction(Method):
         prefill = f'Sure. Here is the compressed content of step {idx}: <step id="{idx}">'
 
         self.stats["analysis_count"] += 1
-        text, usage = self.llm(
-            [
-                {"role": "system", "content": SYS_PROMPT},
-                {"role": "user", "content": user_prompt},
-                {"role": "assistant", "content": prefill},
-            ],
-            kind="reflect",
-            temperature=0.0,  # artifact: temperature=0.0, n=1, stop='</step>'
-            max_tokens=2 * old_tokens + 512,  # artifact sets no cap; this only bounds runaways
-            stop=["</step>"],
-            extra={"continue_final_message": True, "add_generation_prompt": False},
-        )
+        try:
+            text, usage = self.llm(
+                [
+                    {"role": "system", "content": SYS_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                    {"role": "assistant", "content": prefill},
+                ],
+                kind="reflect",
+                temperature=0.0,  # artifact: temperature=0.0, n=1, stop='</step>'
+                max_tokens=2 * old_tokens + 512,  # artifact sets no cap; this only bounds runaways
+                stop=["</step>"],
+                extra={"continue_final_message": True, "add_generation_prompt": False},
+            )
+        except Exception as e:  # reflection failed: keep the step verbatim, as the artifact does
+            self.stats["reflect_errors"] += 1
+            self._record(kind="compress_error", error=repr(e)[:500], where="reflect")
+            return
         if usage.get("finish_reason") != "stop":  # artifact: discard unless the step closed
             self.stats["rejected_truncated"] += 1
             return
@@ -103,7 +111,9 @@ class TrajectoryReduction(Method):
             content = content.partition("<step")[2]
             if ">" in content[:20]:
                 content = content.partition(">")[2]
-        new_tokens = M.count_tokens(content)
+        content = _CALL_RE.sub("", content).strip()  # calls are kept in tool_calls below
+        kept_calls = sum(M.count_tokens(c) for c in _CALL_RE.findall(target))
+        new_tokens = M.count_tokens(content) + kept_calls
         if (old_tokens - new_tokens >= CFG["min_saving_tokens"]
                 or new_tokens < CFG["max_keep_ratio"] * old_tokens):
             self.reduced[steps[idx].key] = content.strip()
