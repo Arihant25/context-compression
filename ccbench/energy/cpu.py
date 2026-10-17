@@ -1,8 +1,10 @@
 """Agent-host CPU energy via Zeus (RAPL) measurement windows.
 
 Used in-process by the proxy (per phase) and the orchestrator (idle baseline).
-Where Zeus cannot read RAPL (e.g. Windows/macOS agent hosts, or unreadable
-powercap counters) the meter is disabled and every reading is ``None``.
+Zeus reads RAPL on Linux and, since Zeus PR #243, on Windows via the Energy Meter
+Interface. Where it cannot read CPU energy (e.g. macOS, or unreadable counters) the
+meter is disabled and every reading is ``None``. Measurements on a busy desktop host
+(e.g. Docker Desktop on Windows) are noisy; the paper's runs use a Linux host.
 """
 
 from __future__ import annotations
