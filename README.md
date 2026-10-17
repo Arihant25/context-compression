@@ -74,6 +74,8 @@ uv run python -m ccbench.analysis.estimate runs/pilot               # projected 
 uv run python -m ccbench.run.orchestrate run --plan main            # the full experiment
 ```
 
+Trials affected by a harness defect found after the fact are re-run with `orchestrate invalidate --run-name <run> --reason "..." <trial ids>`, which logs the reason in `events.jsonl`.
+
 `run` runs one trial at a time and is resumable: re-running it skips any trial that already has a `result.json`.
 
 - Trials whose environment, agent install or verifier failed are retried rather than recorded.
@@ -106,8 +108,11 @@ In OpenCode, its own auto-compaction and tool-output pruning are disabled, as ar
 
 ## Notes on method ports
 
+- **Thinking off, everywhere:** Gemma 4 is served with Google's chat template plus one patch (`scripts/spark/gemma4_chat_template.jinja`). The stock template disables thinking only at the start of a model turn, so the model reasoned after every tool response. Qwen3.8's stock template already disables thinking on every turn.
+
 - **TACO** compresses terminal output, so it is applied to `bash` results. Upstream triggers rule replacement from a structured feedback field that neither harness has, so only uncovered-output rule spawning and confidence boosting are active, as in upstream when that field is empty. Rule pools are kept per (harness, model, benchmark, repetition).
 - **Trajectory Reduction** uses the target model as its reflection LLM, at temperature 0, and drops any truncated reduction. The reduced step text is placed in the step's tool result, which keeps chat templates valid.
 - **SWE-Pruner** adds its `context_focus_question` argument and its bash usage guide to the `bash` tool and to OpenCode's `read` tool. The argument is stripped before the tool runs and shown to the model in later turns.
 - **Envelope handling:** mini-swe-agent wraps command output in JSON. Line-based compressors see the raw output, and their result is put back in the same envelope.
+- **LeanCTX** uses its documented container route (`BASH_ENV` → its `env.sh`), with alias expansion, `LEAN_CTX_AGENT=1` and compress mode; its default track mode only records statistics. tokenjuice runs with `TOKENJUICE_STATS=0`, because its local statistics writer crashes under Bun.
 - **ztk** has no OpenCode integration, so a minimal bridge plugin calls ztk's own rewrite hook. **lowfat** and **tokf** fall back to `cargo install` on images with glibc older than 2.39.
