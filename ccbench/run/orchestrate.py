@@ -105,6 +105,31 @@ def push_code() -> None:
     tar.wait()
 
 
+def _kill_port_holders(ports: list[int]) -> None:
+    """Kill stale ssh processes still bound to our forward ports. After a network
+    drop a half-dead tunnel can keep the ports, and the new one (ExitOnForwardFailure)
+    would then exit at once. Only ssh processes on these exact ports are touched."""
+    pids: set[int] = set()
+    if os.name == "nt":
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[3] == "LISTENING" and                     any(parts[1].endswith(f":{p}") for p in ports):
+                pids.add(int(parts[4]))
+        for pid in pids:
+            name = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                  capture_output=True, text=True).stdout.lower()
+            if "ssh.exe" in name:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    else:
+        for p in ports:
+            out = subprocess.run(["lsof", "-ti", f"tcp:{p}", "-sTCP:LISTEN", "-c", "ssh"],
+                                 capture_output=True, text=True).stdout
+            pids.update(int(x) for x in out.split())
+        for pid in pids:
+            subprocess.run(["kill", str(pid)], capture_output=True)
+
+
 def _listening(port: int) -> bool:
     import socket
 
@@ -156,6 +181,7 @@ class Tunnel:
             return
         if self.proc:
             self.proc.kill()
+        _kill_port_holders([httpx.URL(u).port for u in self.PORTS])
         fwd = []
         for local, remote in ((C.VLLM_URL, 8000), (C.AUX_URL, 8100), (C.PRUNER_URL, 8101),
                               (C.ZEUS_URL, 8200)):
