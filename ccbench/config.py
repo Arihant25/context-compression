@@ -184,16 +184,18 @@ MAX_OUTPUT_TOKENS = 16384
 # --------------------------------------------------------------------------
 # Method hyper-parameters (each from the method's paper/artifact defaults)
 # --------------------------------------------------------------------------
-OBS_MASKING = {"window": 10}  # Lindenbauer et al. best M
+OBS_MASKING = {"window": 10}  # last M observations (tool results); paper's SWE-agent setting
 TRAJECTORY_REDUCTION = {  # AgentDiet artifact defaults (traj_analyzer.py)
     "ctx_before": 1, "ctx_after": 2, "threshold_tokens": 500,
     "min_saving_tokens": 400, "max_keep_ratio": 0.8,
 }
 SWE_PRUNER = {"threshold": 0.5, "tools": ("bash", "read")}
-LONGCODEZIP = {
-    "rate": 0.5,
-    "min_tokens": 500,  # only compress code-bearing outputs at least this long
-    "tools": ("read", "bash"),
+LONGCODEZIP = {  # paper's code-completion setting (Sec. V): budget B, R_fine, beta
+    "budget_tokens": 2048,  # compress only code longer than B, to rate = B / n
+    "fine_ratio": 0.8,
+    "importance_beta": 0.5,
+    "use_knapsack": True,
+    "query_tokens": 256,  # query = task statement, kept short like the paper's queries
     "scorer": "Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int4",  # LongCodeZip default
 }
 TACO = {"uncovered_threshold": 3000, "task_category": "general"}

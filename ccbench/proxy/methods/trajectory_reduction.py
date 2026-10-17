@@ -7,17 +7,17 @@ reflect on step s-1-ctx_after with ctx_before earlier and ctx_after later steps
 as context; skip steps under 500 tokens; keep the reduction only if it saves
 >=400 tokens or more than 20%.
 
-Differences from the artifact, forced by running behind OpenCode:
-  * the reflection LLM is the target model itself (artifact: GPT-5 mini);
-  * the reduced step is written into the step's first tool result while the
-    assistant's tool_calls stay in place, so both models' chat templates keep a
-    valid assistant/tool alternation (artifact: one assistant message).
+As in the artifact (expert.py perform_erase_step), a reduced step is replaced by a
+single assistant message "(System reminder: compressed for better efficiency) ..."
+that carries the reduced <think>/<call>/<result> text, so call arguments can be
+compressed too; steps own the user messages that follow them (rendered <user>).
+The one unavoidable difference: the reflection LLM is the target model with
+thinking off (artifact: GPT-5 mini via API, which cannot be energy-measured here).
 """
 
 from __future__ import annotations
 
-import re
-
+from ccbench.config import MAX_OUTPUT_TOKENS as C_MAX_OUT
 from ccbench.config import TRAJECTORY_REDUCTION as CFG
 from ccbench.proxy import messages as M
 from ccbench.proxy.methods.base import Method
@@ -46,7 +46,6 @@ You should only process the text within the <step> tag with the given id. STOP O
 """.strip()
 
 REMINDER = "(System reminder: compressed for better efficiency)"
-_CALL_RE = re.compile(r'<call tool="[^"]*">.*?</call>', re.S)
 
 
 class TrajectoryReduction(Method):
@@ -62,7 +61,7 @@ class TrajectoryReduction(Method):
     # -- the reflection step -------------------------------------------------
     def _maybe_reduce(self, messages: list[dict]) -> None:
         before, after = CFG["ctx_before"], CFG["ctx_after"]
-        steps = M.steps(messages)
+        steps = M.steps(messages, include_user=True)
         turn = len(steps)
         if turn < before + after:
             return
@@ -95,7 +94,7 @@ class TrajectoryReduction(Method):
                 ],
                 kind="reflect",
                 temperature=0.0,  # artifact: temperature=0.0, n=1, stop='</step>'
-                max_tokens=2 * old_tokens + 512,  # artifact sets no cap; this only bounds runaways
+                max_tokens=C_MAX_OUT,  # artifact sets no cap; the global output cap applies
                 stop=["</step>"],
                 extra={"continue_final_message": True, "add_generation_prompt": False},
             )
@@ -111,9 +110,7 @@ class TrajectoryReduction(Method):
             content = content.partition("<step")[2]
             if ">" in content[:20]:
                 content = content.partition(">")[2]
-        content = _CALL_RE.sub("", content).strip()  # calls are kept in tool_calls below
-        kept_calls = sum(M.count_tokens(c) for c in _CALL_RE.findall(target))
-        new_tokens = M.count_tokens(content) + kept_calls
+        new_tokens = M.count_tokens(content)
         if (old_tokens - new_tokens >= CFG["min_saving_tokens"]
                 or new_tokens < CFG["max_keep_ratio"] * old_tokens):
             self.reduced[steps[idx].key] = content.strip()
@@ -126,21 +123,15 @@ class TrajectoryReduction(Method):
         self._maybe_reduce(messages)
         if not self.reduced:
             return messages
-        out = list(messages)
-        for st in M.steps(messages):
+        drop: set[int] = set()
+        replace: dict[int, dict] = {}
+        for st in M.steps(messages, include_user=True):
             content = self.reduced.get(st.key)
             if content is None:
                 continue
-            a = st.indices[0]
-            out[a] = M.set_text(messages[a], "")
-            tools = st.indices[1:]
-            if not tools:  # no tool result to carry the text: keep it on the assistant
-                out[a] = M.set_text(messages[a], f"{REMINDER} {content}")
-                continue
-            out[tools[0]] = M.set_text(messages[tools[0]], f"{REMINDER} {content}")
-            for k in tools[1:]:
-                out[k] = M.set_text(messages[k], f"{REMINDER} (see above)")
-        return out
+            replace[st.indices[0]] = {"role": "assistant", "content": f"{REMINDER} {content}"}
+            drop.update(st.indices[1:])
+        return [replace.get(i, m) for i, m in enumerate(messages) if i not in drop]
 
     def finish(self, accept: bool = True) -> dict:
         super().finish(accept)

@@ -141,7 +141,10 @@ class Step:
     indices: list[int]  # message positions (assistant first)
 
 
-def steps(messages: list[dict]) -> list[Step]:
+def steps(messages: list[dict], include_user: bool = False) -> list[Step]:
+    """Agent steps. With ``include_user`` a step also owns the user messages that follow
+    it before the next assistant message (AgentDiet's steps include e.g. format errors)."""
+    follow = ("tool", "user") if include_user else ("tool",)
     out: list[Step] = []
     i = 0
     while i < len(messages):
@@ -151,7 +154,7 @@ def steps(messages: list[dict]) -> list[Step]:
             continue
         idx = [i]
         j = i + 1
-        while j < len(messages) and messages[j].get("role") == "tool":
+        while j < len(messages) and messages[j].get("role") in follow:
             idx.append(j)
             j += 1
         tcs = m.get("tool_calls") or []
@@ -173,10 +176,92 @@ def render_step(messages: list[dict], step: Step, idx: int) -> str:
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
                 out.append(f'<call tool="{fn.get("name", "")}">{(fn.get("arguments") or "").strip()}</call>')
+        elif m.get("role") == "user":
+            if text.strip():
+                out.append(f"<user>{text}</user>")
         elif text.strip():
             out.append(f"<result>{text}</result>")
     out.append("</step>")
     return "\n".join(out)
+
+
+def add_tool_param(tools: list[dict], name: str, description: str,
+                   only: tuple[str, ...] | None = None) -> list[dict]:
+    """Copy of ``tools`` with an optional string argument added (to ``only`` tools, or all)."""
+    out = []
+    for t in tools:
+        fn = (t or {}).get("function") or {}
+        if only is None or fn.get("name") in only:
+            t = copy.deepcopy(t)
+            params = t["function"].setdefault("parameters", {"type": "object", "properties": {}})
+            params.setdefault("properties", {})[name] = {"type": "string", "description": description}
+        out.append(t)
+    return out
+
+
+def pop_tool_arg(msg: dict, name: str) -> tuple[dict, dict[str, str]]:
+    """Remove argument ``name`` from the assistant reply's tool calls (the agent's own
+    tools would reject it). Returns (clean message, {tool_call_id: value})."""
+    tcs = msg.get("tool_calls")
+    if not tcs:
+        return msg, {}
+    found: dict[str, str] = {}
+    new = []
+    for tc in tcs:
+        fn = tc.get("function") or {}
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except json.JSONDecodeError:
+            new.append(tc)
+            continue
+        if isinstance(args, dict) and name in args:
+            v = args.pop(name)
+            if isinstance(v, str) and v.strip():
+                found[tc.get("id", "")] = v.strip()
+            tc = {**tc, "function": {**fn, "arguments": json.dumps(args)}}
+        new.append(tc)
+    return {**msg, "tool_calls": new}, found
+
+
+def reinsert_tool_arg(messages: list[dict], name: str, values: dict[str, str]) -> list[dict]:
+    """Show the model its own past argument values again (as the original agents keep them)."""
+    out = messages
+    for i, m in enumerate(messages):
+        tcs = m.get("tool_calls") if m.get("role") == "assistant" else None
+        if not tcs or not any(tc.get("id") in values for tc in tcs):
+            continue
+        new_tcs = []
+        for tc in tcs:
+            v = values.get(tc.get("id", ""))
+            if v:
+                fn = tc.get("function") or {}
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = None
+                if isinstance(args, dict) and name not in args:
+                    args[name] = v
+                    tc = {**tc, "function": {**fn, "arguments": json.dumps(args)}}
+            new_tcs.append(tc)
+        if out is messages:
+            out = list(messages)
+        out[i] = {**m, "tool_calls": new_tcs}
+    return out
+
+
+def append_system(messages: list[dict], text: str) -> list[dict]:
+    """Append ``text`` to the system prompt (inserting one if there is none)."""
+    out = list(messages)
+    if out and out[0].get("role") == "system":
+        out[0] = set_text(out[0], get_text(out[0]).rstrip() + "\n" + text)
+    else:
+        out.insert(0, {"role": "system", "content": text.strip()})
+    return out
+
+
+def truncate_tokens(text: str, n: int) -> str:
+    toks = _encoding().encode(text, disallowed_special=())
+    return text if len(toks) <= n else _encoding().decode(toks[:n])
 
 
 def deep_copy(messages: list[dict]) -> list[dict]:

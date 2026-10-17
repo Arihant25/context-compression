@@ -16,13 +16,19 @@ The rule-evolution LLM is the target model. Its calls are tagged
 ``taco_gen`` (planner/evolver: the one-time cost E_gen for N*) or ``taco_llm``
 (per-output tier-2 compression), separately from the agent's own calls.
 
-Port notes: TACO compresses terminal output, so only OpenCode's ``bash`` tool
-results are processed. Upstream calls ``detect_complaint`` with only the
-agent's structured ``compression_feedback`` field (terminus_2.py:1558); OpenCode
-has no such field, so the same call is made with it empty. Complaint-driven
-replacement therefore never fires (as upstream whenever the agent leaves the
-field empty); rule evolution happens through uncovered-output spawning and
-confidence boosting, exactly as upstream.
+Agent-side protocol, as in the evaluation (templates/terminus-json-plain.txt):
+the agent is told outputs may be compressed and can set ``compression_feedback``
+to exactly "need_full_output" (prefixing its analysis with a fixed marker). Here
+the field is an optional argument on every tool call (Terminus' JSON response is
+a single object; our agents answer with tool calls), its note is appended to the
+system prompt with the wording adapted accordingly (marked [adapted]), and the
+value is passed to ``detect_complaint`` exactly as terminus_2.py:1558 does.
+
+Port notes: only ``bash`` results are compressed (TACO compresses terminal
+output); the task statement comes from the benchmark (orchestrator meta), as
+Terminus receives it; the planner gets an empty terminal state because the proxy
+cannot see the tmux screen; compression applies to the output the harness returns
+(after its own truncation), since the proxy sits after the harness.
 """
 
 from __future__ import annotations
@@ -91,6 +97,19 @@ def _parse_llm_json(text: str) -> dict:
     return {"is_redundant": False, "status": "success", "summary": text}
 
 
+FEEDBACK_ARG = "compression_feedback"
+# templates/terminus-json-plain.txt:33 (field description), verbatim
+FEEDBACK_DESCRIPTION = ('Set to exactly "need_full_output" only when compressed output is missing '
+                        'critical details; otherwise omit it')
+# templates/terminus-json-plain.txt:3-6, verbatim except the [adapted] field locations
+SYSTEM_NOTE = """
+Note: Terminal outputs may be compressed to save context. When you see a compression header such as "[Terminal output compressed: ...]" at the start of output, or an inline header such as "[pip output compressed] [11 lines removed]", compression was applied. If critical information is missing because of compression, you must do both of the following:
+1. Set the optional [adapted: tool-call argument] "compression_feedback" to exactly "need_full_output"
+2. Start [adapted: your message text] with the exact fixed prefix: "[Compression Complaint] need_full_output"
+After that fixed prefix, briefly state what critical information is missing. Omit "compression_feedback" entirely when compression did not hide critical information.
+"""
+
+
 class Taco(ObservationCompressor):
     name = "taco"
 
@@ -107,12 +126,13 @@ class Taco(ObservationCompressor):
         self.initialised = False
         self.episode = 0
         self.seen_assistants = 0
+        self.feedback_values: dict[str, str] = {}  # first tool_call id -> compression_feedback
         self.stats.update(rules_initial=0, rules_spawned=0, complaints=0, llm_compress=0)
 
     # -- task start ----------------------------------------------------------
     def _init_plan(self, messages: list[dict]) -> None:
         self.initialised = True
-        self.instruction = M.task_instruction(messages)
+        self.instruction = self.task_text(messages)
         cached = self.pool.load(CFG["task_category"])
         self.client.kind = "taco_gen"
         planner = CompressionPlanner(self.client, evo_logger=self.evo_logger)
@@ -147,9 +167,12 @@ class Taco(ObservationCompressor):
         assistants = [m for m in messages if m.get("role") == "assistant"]
         for msg in assistants[self.seen_assistants:]:
             self.episode += 1
+            tcs = msg.get("tool_calls") or []
+            fb = next((self.feedback_values[tc.get("id")] for tc in tcs
+                       if tc.get("id") in self.feedback_values), "")
             signal = self.feedback.detect_complaint(
                 episode=self.episode, agent_response=M.get_text(msg),
-                compression_feedback="")
+                compression_feedback=fb)
             self.client.kind = "taco_gen"
             if signal:
                 self.stats["complaints"] += 1
@@ -162,6 +185,23 @@ class Taco(ObservationCompressor):
             elif self.feedback._last_rules_applied:
                 self.evolver.boost_confidence(self.rules, self.feedback._last_rules_applied)
         self.seen_assistants = len(assistants)
+
+    def prepare_request(self, body: dict) -> dict:
+        if not body.get("tools"):
+            return body
+        return {**body, "tools": M.add_tool_param(body["tools"], FEEDBACK_ARG, FEEDBACK_DESCRIPTION)}
+
+    def postprocess_message(self, msg: dict) -> dict:
+        msg, found = M.pop_tool_arg(msg, FEEDBACK_ARG)
+        for cid, v in found.items():  # the parser accepts only this exact value
+            if v.strip().lower() == "need_full_output":
+                self.feedback_values[cid] = "need_full_output"
+        return msg
+
+    def compress(self, messages: list[dict]) -> list[dict]:
+        out = super().compress(messages)
+        out = M.reinsert_tool_arg(out, FEEDBACK_ARG, self.feedback_values)
+        return M.append_system(out, SYSTEM_NOTE)
 
     def before_observations(self, messages: list[dict]) -> None:
         if not self.initialised:

@@ -22,6 +22,7 @@ from typing import Any
 import httpx
 
 from ccbench.config import ModelSpec
+from ccbench.proxy import messages as M
 
 
 @dataclass
@@ -43,6 +44,15 @@ class Method:
         self._events: list[dict] = []
         self._lock = threading.Lock()
         self._http = httpx.Client(timeout=httpx.Timeout(900.0, connect=10.0))
+
+    def task_text(self, messages: list[dict]) -> str:
+        """The benchmark's task statement (passed by the orchestrator); the first user
+        message is a fallback (for mini-swe-agent it is wrapped in its instance template)."""
+        return self.ctx.meta.get("instruction") or M.task_instruction(messages)
+
+    @property
+    def harness(self) -> str:
+        return self.ctx.meta.get("harness", "opencode")
 
     # ---- hooks -----------------------------------------------------------
     def prepare_request(self, body: dict) -> dict:

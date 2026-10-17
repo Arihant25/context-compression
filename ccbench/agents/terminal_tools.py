@@ -17,7 +17,7 @@ Caveats recorded for the paper:
   * LeanCTX's shell hook reaches OpenCode's bash tool through BASH_ENV -> its own
     env.sh (its documented container route), with alias expansion, LEAN_CTX_AGENT=1
     and compress mode; its default track mode only records statistics.
-  * tokenjuice runs with TOKENJUICE_STATS=0 (see TOOL_ENV).
+  * tokenjuice runs with TOKENJUICE_STATS=off (see TOOL_ENV).
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ _SAVE = r'''
 node -e '
 const fs=require("fs"),d=process.env.HOME+"/.config/opencode/",p=d+"opencode.json";
 let c={}; try { c=JSON.parse(fs.readFileSync(p,"utf8")); } catch (e) {}
-const keep={}; for (const k of ["mcp","plugin"]) if (c[k]) keep[k]=c[k];
+const keep={}; for (const k of ["mcp","plugin","instructions","permission"]) if (c[k]) keep[k]=c[k];
 fs.writeFileSync(d+"ccbench-tool.json",JSON.stringify(keep,null,2));'
 '''
 
@@ -48,6 +48,8 @@ if (!fs.existsSync(s)) process.exit(0);
 const c=fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):{}, t=JSON.parse(fs.readFileSync(s,"utf8"));
 if (t.mcp) c.mcp=Object.assign({},c.mcp||{},t.mcp);
 if (t.plugin) c.plugin=[...new Set([...(c.plugin||[]),...t.plugin])];
+if (t.instructions) c.instructions=[...new Set([...(c.instructions||[]),...t.instructions])];
+if (t.permission) c.permission=Object.assign({},t.permission,c.permission||{});
 fs.writeFileSync(p,JSON.stringify(c,null,2));'
 '''
 
@@ -83,7 +85,7 @@ test -f "$HOME/.config/opencode/plugins/tokenjuice.js"
   install -m755 "$(find "$T" -type f -name lowfat | head -1)" "$BIN/lowfat"
 else cargo_fallback lowfat; fi
 lowfat opencode install </dev/null
-ls "$HOME/.config/opencode/plugins/" | grep -q lowfat && lowfat --version
+{ test -f "$HOME/.config/opencode/plugins/lowfat.ts" || test -f "$HOME/.config/opencode/plugins/lowfat-v2/index.js"; } && lowfat --version
 ''',
     "tokf": _PRE + r'''if glibc_ok; then
   curl -fsSL https://github.com/mpecan/tokf/releases/download/tokf-v0.2.54/tokf-v0.2.54-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$T"
@@ -101,8 +103,8 @@ c.mcp=c.mcp||{};
 for (const s of process.env.PARE_SERVERS.split(/\s+/).filter(Boolean))
   c.mcp["pare-"+s]={type:"local",command:[process.execPath,process.env.NB+"/pare-"+s],enabled:true};
 fs.writeFileSync(p,JSON.stringify(c,null,2));'
-curl -fsSL https://raw.githubusercontent.com/Dave-London/Pare/v0.22.2/rules/CLAUDE.md >> "$HOME/.config/opencode/AGENTS.md" \
-  || curl -fsSL https://raw.githubusercontent.com/Dave-London/Pare/main/rules/CLAUDE.md >> "$HOME/.config/opencode/AGENTS.md"
+# rules at the commit tagged @paretools/*@0.22.2 (the npm package does not ship them)
+curl -fsSL https://raw.githubusercontent.com/Dave-London/Pare/39620a5981aa173027e88b1b893340b58f4ffa84/rules/CLAUDE.md >> "$HOME/.config/opencode/AGENTS.md"
 ''',
     "ztk": _PRE + r'''curl -fsSL https://github.com/codejunkie99/ztk/releases/download/v0.3.1/ztk-x86_64-linux-musl.tar.gz | tar -xz -C "$T"
 install -m755 "$(find "$T" -type f -name ztk | head -1)" "$BIN/ztk"
@@ -136,5 +138,5 @@ TOOL_ENV: dict[str, dict[str, str]] = {
     # tokenjuice 0.8.5's local usage-stats writer calls Dir.close().catch(), which throws
     # under Bun (OpenCode's runtime) and turns every bash result into a tool error.
     # Stats are local telemetry only; disabling them leaves compaction unchanged.
-    "tokenjuice": {"TOKENJUICE_STATS": "0"},
+    "tokenjuice": {"TOKENJUICE_STATS": "off"},
 }

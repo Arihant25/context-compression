@@ -63,6 +63,9 @@ class LczIn(BaseModel):
     query: str = ""
     rate: float = 0.5
     language: str = "python"
+    fine_ratio: float | None = None
+    importance_beta: float = 0.5
+    use_knapsack: bool = True
 
 
 @app.get("/health")
@@ -90,7 +93,10 @@ def lcz(req: LczIn) -> dict:
         model = _load_lcz()
         t0 = time.time()
         res = model.compress_code_file(code=req.code, query=req.query, instruction="",
-                                       rate=req.rate, language=req.language)
+                                       rate=req.rate, language=req.language,
+                                       fine_ratio=req.fine_ratio,
+                                       importance_beta=req.importance_beta,
+                                       use_knapsack=req.use_knapsack)
         dt = time.time() - t0
     return {"compressed_code": res["compressed_code"], "elapsed_s": dt,
             "origin_tokens": res.get("original_tokens"), "left_tokens": res.get("compressed_tokens")}

@@ -1,19 +1,18 @@
 """SWE-Pruner (Wang et al., 2026): goal-conditioned line pruning by a 0.6B skimmer.
 
-Follows the official integrations (swe-pruner/examples/
-tool_utils_openhands.py): read-type tools gain an optional
-``context_focus_question`` argument with the upstream description, and the
-bash tool description gets upstream's usage guidance appended verbatim. When
-the agent supplies a question, the tool output is pruned by the skimmer (aux
-service on the Spark, threshold 0.5); otherwise it is returned unchanged.
+Each harness gets the SWE-Pruner integration that matches its agent type:
+  * mini-swe-agent -> their SWE-bench evaluation (downstream_eval/.../mini-swe-agent--
+    with-pruning): system-prompt guidance (templates/pruner.yaml), pruner client with
+    min_chars=500 and threshold 0.5, output labels from agents/default.py;
+  * OpenCode (tool-calling, like OpenHands) -> their OpenHands integration
+    (examples/tool_utils_openhands.py, sweqa/openhands-qa/tool_utils.py): the
+    context_focus_question parameter and the bash-description guidance, and the
+    OpenHands output labels; threshold 0.5 (paper, App. D.1) and the same min_chars.
+The agent fills the optional ``context_focus_question`` argument; the proxy strips it
+before the agent's own tool runs it and re-inserts it in the history the model sees
+(upstream keeps it in the action). Outputs without a question are untouched.
 
-OpenCode's own tools would reject an unknown argument, so the proxy strips the
-question before returning the tool call to OpenCode and re-inserts it into the
-history the model sees on later turns (upstream keeps it in the action).
-``bash`` follows upstream; ``read`` is OpenCode's equivalent of upstream's
-``cat`` tool in the Claude-Agent-SDK integration.
-
-Cost attribution: the goal hint is produced inside the agent's own generation
+Cost attribution: the question is produced inside the agent's own generation
 (E_infer); the skimmer is E_compress.
 """
 
@@ -97,6 +96,23 @@ Gives some context for the query is better for more effective filtering.
 """
 
 
+MIN_CHARS = 500  # mini-swe-agent--with-pruning pruner config (templates/pruner.yaml)
+
+# Output labels, verbatim from each integration.
+LABELS = {
+    "mswea": {  # mini-swe-agent--with-pruning/src/minisweagent/agents/default.py
+        "pruned": "Filtered some unrelevant parts judged by your context_focus_question, good try! Filtered Output:\n",
+        "kept": "All outputs are judged as relevent! Output:\n",
+        "error": "[Pruner Error]: {err}\n\nOriginal Output:\n{text}",
+    },
+    "opencode": {  # sweqa/openhands-qa/tool_utils.py (OpenHands integration)
+        "pruned": "Filtered some outputs, good try! Pruned output: \n",
+        "kept": "All outputs are judged relevant. Raw output: \n",
+        "error": "[Pruner Error]: {err}\n\nOriginal Output:\n{text}",
+    },
+}
+
+
 class SwePruner(ObservationCompressor):
     name = "swe_pruner"
 
@@ -119,7 +135,7 @@ class SwePruner(ObservationCompressor):
                 params.setdefault("properties", {})[PARAM] = {
                     "type": "string", "description": PARAM_DESCRIPTION,
                 }
-                if f.get("name") == "bash":
+                if f.get("name") == "bash" and self.harness != "mswea":
                     f["description"] = (f.get("description") or "") + "\n" + BASH_GUIDANCE
             new_tools.append(t)
         body["tools"] = new_tools
@@ -181,15 +197,27 @@ class SwePruner(ObservationCompressor):
         return out
 
     def compress(self, messages: list[dict]) -> list[dict]:
-        return self._with_guidance(self._reinsert_questions(super().compress(messages)))
+        out = self._reinsert_questions(super().compress(messages))
+        return self._with_guidance(out) if self.harness == "mswea" else out
 
     def compress_one(self, r: M.ToolResult, messages: list[dict]) -> str | None:
         q = self.questions.get(r.call_id)
         if not q or not r.text:
-            return None
-        res = self.aux("/swe_pruner/prune", {"query": q, "code": r.text,
-                                             "threshold": CFG["threshold"]}, kind="prune")
-        return res.get("pruned_code") or None
+            return None  # no question: output untouched, unlabelled (as upstream)
+        lab = LABELS["mswea" if self.harness == "mswea" else "opencode"]
+        if len(r.text) <= MIN_CHARS:  # upstream client returns the code unpruned
+            return lab["kept"] + r.text
+        try:
+            res = self.aux("/swe_pruner/prune", {"query": q, "code": r.text,
+                                                 "threshold": CFG["threshold"]}, kind="prune")
+        except Exception as e:
+            return lab["error"].format(err=repr(e)[:300], text=r.text)
+        if res.get("error"):
+            return lab["error"].format(err=res["error"], text=r.text)
+        pruned = res.get("pruned_code")
+        if pruned is None or res.get("left_tokens") == res.get("origin_tokens"):
+            return lab["kept"] + r.text
+        return lab["pruned"] + pruned
 
     def finish(self, accept: bool = True) -> dict:
         out = super().finish(accept)

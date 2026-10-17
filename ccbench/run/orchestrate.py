@@ -362,8 +362,9 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
     if trial_dir.exists():  # leftovers of an interrupted attempt
         shutil.move(str(trial_dir), str(run_dir / "attempts" / f"{t.id}__{int(time.time())}"))
     trial_dir.mkdir(parents=True)
-    group_dir = (run_dir / "method_state"
-                 / f"{t.harness}__{t.model}__{t.benchmark}__{t.condition.key}__r{t.rep}")
+    # state shared across a condition's trials (TACO's rule pool), carried over between
+    # repetitions like upstream's experiment-level cache across iterations
+    group_dir = run_dir / "method_state" / f"{t.harness}__{t.model}__{t.benchmark}__{t.condition.key}"
 
     # idle baselines over the last IDLE_WINDOW_S of the cooldown
     cpu.begin("idle")
@@ -381,6 +382,8 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
         "trial_id": t.id, "method": t.condition.method, "model": t.model,
         "trial_dir": str(trial_dir), "run_dir": str(group_dir),
         "meta": {"harness": t.harness, "benchmark": t.benchmark, "task": t.task, "rep": t.rep,
+                 "instruction": (C.BENCHMARKS[t.benchmark].task_dir(t.task) / "instruction.md")
+                 .read_text(encoding="utf-8"),
                  "terminal_tool": t.condition.terminal_tool},
     }).raise_for_status()
     httpx.post(f"{C.ZEUS_URL}/window/begin", json={"key": t.id}, timeout=30).raise_for_status()
