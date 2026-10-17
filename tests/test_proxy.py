@@ -46,12 +46,12 @@ async def _roundtrip(tmp_path, method: str):
     S._client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock), base_url="http://mock")
     proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S.app), base_url="http://proxy")
     r = await proxy.post("/admin/trials", json={
-        "trial_id": "T1", "method": method, "model": "qwen38-27b",
+        "trial_id": "T1", "method": method, "model": "qwen36-35b-a3b",
         "trial_dir": str(tmp_path / "trial"), "run_dir": str(tmp_path / "run")})
     assert r.status_code == 200
     tools = [{"type": "function", "function": {"name": "bash", "parameters": {
         "type": "object", "properties": {"command": {"type": "string"}}}}}]
-    body = {"model": "qwen38-27b", "stream": True, "messages": make_history(4), "tools": tools,
+    body = {"model": "qwen36-35b-a3b", "stream": True, "messages": make_history(4), "tools": tools,
             "temperature": 0.0, "max_tokens": 999999}
     r = await proxy.post("/t/T1/v1/chat/completions", json=body)
     assert r.status_code == 200
@@ -124,7 +124,7 @@ async def test_slow_generation_streams_keepalives(tmp_path, monkeypatch):
     C.VLLM_URL = "http://mock"
     S2._client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock), base_url="http://mock")
     proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S2.app), base_url="http://proxy")
-    await proxy.post("/admin/trials", json={"trial_id": "T2", "method": "baseline", "model": "qwen38-27b",
+    await proxy.post("/admin/trials", json={"trial_id": "T2", "method": "baseline", "model": "qwen36-35b-a3b",
                                             "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
     r = await proxy.post("/t/T2/v1/chat/completions", json={
         "stream": True, "messages": make_history(2),
@@ -145,7 +145,7 @@ async def test_finish_cancels_inflight_generation(tmp_path, monkeypatch):
 
     monkeypatch.setattr(S3, "_stream_upstream", hang)
     proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S3.app), base_url="http://proxy")
-    await proxy.post("/admin/trials", json={"trial_id": "T3", "method": "baseline", "model": "qwen38-27b",
+    await proxy.post("/admin/trials", json={"trial_id": "T3", "method": "baseline", "model": "qwen36-35b-a3b",
                                             "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
     req = asyncio.create_task(proxy.post("/t/T3/v1/chat/completions", json={
         "messages": make_history(2),
@@ -173,7 +173,7 @@ async def test_slow_nonstreaming_gets_whitespace_keepalive(tmp_path, monkeypatch
     C.VLLM_URL = "http://mock"
     S4._client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock), base_url="http://mock")
     proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S4.app), base_url="http://proxy")
-    await proxy.post("/admin/trials", json={"trial_id": "T4", "method": "baseline", "model": "qwen38-27b",
+    await proxy.post("/admin/trials", json={"trial_id": "T4", "method": "baseline", "model": "qwen36-35b-a3b",
                                             "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
     r = await proxy.post("/t/T4/v1/chat/completions", json={
         "messages": make_history(2),
@@ -191,7 +191,7 @@ async def test_transport_error_is_logged_and_turn_not_consumed(tmp_path, monkeyp
 
     monkeypatch.setattr(S5, "_stream_upstream", broken)
     proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S5.app), base_url="http://proxy")
-    await proxy.post("/admin/trials", json={"trial_id": "T5", "method": "baseline", "model": "qwen38-27b",
+    await proxy.post("/admin/trials", json={"trial_id": "T5", "method": "baseline", "model": "qwen36-35b-a3b",
                                             "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
     tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
     r = await proxy.post("/t/T5/v1/chat/completions", json={"messages": make_history(2), "tools": tools})

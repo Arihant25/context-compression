@@ -11,7 +11,7 @@ The paper measures how context-compression methods change the **energy use** and
 | Agent harness | OpenCode 1.19.2, mini-swe-agent 2.4.6 |
 | Context-compression method | Baseline (no compression), SWE-Pruner, LongCodeZip, TACO, Trajectory Reduction (AgentDiet), Observation Masking |
 | Terminal-output tool (RQ5, OpenCode only, baseline method only) | rtk, LeanCTX, TokenJuice, lowfat, ztk, tokf, Pare |
-| Target model (NVFP4, vLLM 0.27.1) | Qwen3.8 27B, Gemma 4 26B-A4B |
+| Target model (NVFP4, vLLM 0.27.1) | Qwen3.6 35B-A3B, Gemma 4 26B-A4B |
 | Benchmark | Terminal-Bench 2.1, DeepSWE (20 tasks each, stratified, seed fixed in `tasks.json`) |
 
 RQ5 is OpenCode-only because the terminal-output tools ship plugins for OpenCode, not for mini-swe-agent.
@@ -54,7 +54,7 @@ agent host (x86-64, Docker)                          GPU host (DGX Spark)
 ## Requirements
 
 - **GPU host:** an NVIDIA GPU with Docker, the NVIDIA container toolkit and Python 3, reachable over SSH (`CCBENCH_SPARK_SSH`, default `dgx-spark`).
-  - The Hugging Face cache must contain `nvidia/Qwen3.8-27B-NVFP4`, `nvidia/Gemma-4-26B-A4B-NVFP4`, `ayanami-kitasan/code-pruner`, `Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int4`, and `Qwen/Qwen2.5-Coder-0.5B-Instruct`.
+  - The Hugging Face cache must contain `nvidia/Qwen3.6-35B-A3B-NVFP4`, `nvidia/Gemma-4-26B-A4B-NVFP4`, `ayanami-kitasan/code-pruner`, `Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int4`, and `Qwen/Qwen2.5-Coder-0.5B-Instruct`.
   - vLLM 0.27.1 runs from `~/ccbench/vllm-venv`, LongCodeZip (GPTQ scorer) from `~/ccbench/aux-venv` and SWE-Pruner from `~/ccbench/pruner-venv`; they need different transformers versions. `scripts/spark/*-requirements.txt` list their exact versions.
 - **Agent host:** Linux x86-64 with Docker and [uv](https://docs.astral.sh/uv/). CPU energy needs readable RAPL counters. The harness also runs on Windows or macOS with Docker Desktop, but without CPU energy.
 
@@ -108,7 +108,7 @@ In OpenCode, its own auto-compaction and tool-output pruning are disabled, as ar
 
 ## Notes on method ports
 
-- **Thinking off, everywhere:** Gemma 4 is served with Google's chat template plus one patch (`scripts/spark/gemma4_chat_template.jinja`). The stock template disables thinking only at the start of a model turn, so the model reasoned after every tool response. Qwen3.8's stock template already disables thinking on every turn.
+- **Thinking off, everywhere:** Gemma 4 is served with Google's chat template plus one patch (`scripts/spark/gemma4_chat_template.jinja`). The stock template disables thinking only at the start of a model turn, so the model reasoned after every tool response. Qwen3.6's stock template already disables thinking on every turn.
 
 - **TACO** compresses terminal output, so it is applied to `bash` results. Upstream triggers rule replacement from a structured feedback field that neither harness has, so only uncovered-output rule spawning and confidence boosting are active, as in upstream when that field is empty. Rule pools are kept per (harness, model, benchmark, repetition).
 - **Trajectory Reduction** uses the target model as its reflection LLM, at temperature 0, and drops any truncated reduction. The reduced step text is placed in the step's tool result, which keeps chat templates valid.

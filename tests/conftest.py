@@ -41,6 +41,6 @@ def history() -> list[dict]:
 
 @pytest.fixture
 def ctx(tmp_path: Path) -> MethodContext:
-    return MethodContext(model=C.MODELS["qwen38-27b"], upstream_url="http://upstream",
+    return MethodContext(model=C.MODELS["qwen36-35b-a3b"], upstream_url="http://upstream",
                          aux_url="http://aux", trial_id="t1", trial_dir=tmp_path / "trial",
                          run_dir=tmp_path / "run")

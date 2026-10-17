@@ -48,17 +48,21 @@ class ModelSpec:
 
 
 MODELS: dict[str, ModelSpec] = {
-    "qwen38-27b": ModelSpec(
-        key="qwen38-27b",
-        hf_id="nvidia/Qwen3.8-27B-NVFP4",
+    "qwen36-35b-a3b": ModelSpec(
+        key="qwen36-35b-a3b",
+        hf_id="nvidia/Qwen3.6-35B-A3B-NVFP4",
         vllm_args=(
+            # Qwen3.6 model card (vLLM, tool call): qwen3 reasoning parser, qwen3_coder tool
+            # parser, --language-model-only for text-only use; FP8 KV cache as in NVIDIA's
+            # DGX Spark recipe for this checkpoint (its speculative MTP decoding is left out:
+            # not used for the other model either)
             "--reasoning-parser", "qwen3",
             "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
-            # text-only agents: do not reserve vision-encoder memory
-            "--limit-mm-per-prompt", '{"image": 0, "video": 0}',
+            "--language-model-only",
+            "--kv-cache-dtype", "fp8", "--trust-remote-code",
             "--enable-prompt-tokens-details",  # cached (prefix-hit) prompt tokens in usage
         ),
-        # Qwen3.8 model card, "Instruct (or non-thinking) mode".
+        # Qwen3.6-35B-A3B model card, "Instruct (or non-thinking) mode".
         sampling={"temperature": 0.7, "top_p": 0.8, "top_k": 20,
                   "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
         no_think={"chat_template_kwargs": {"enable_thinking": False}},
