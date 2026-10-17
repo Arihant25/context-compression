@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Start the auxiliary compressor service (SWE-Pruner skimmer + LongCodeZip
-# scorer) on the DGX Spark from its own pinned venv (scripts/spark/aux-venv-requirements.txt),
-# kept separate from vLLM's because gptqmodel pulls newer transformers/hub versions.
-# usage: aux_serve.sh [preload=pruner,lcz]
+# Start one auxiliary compressor service on the DGX Spark, each in its own venv
+# and tmux server (own systemd scope):
+#   aux    -> LongCodeZip (GPTQ scorer), ~/ccbench/aux-venv    (transformers 5.x + gptqmodel), port 8100
+#   pruner -> SWE-Pruner,                ~/ccbench/pruner-venv (transformers 4.57.1, its tested version), port 8101
+# usage: aux_serve.sh <aux|pruner>
 set -euo pipefail
-PRELOAD=${1:-pruner,lcz}
-VENV="$HOME/ccbench/aux-venv"
-tmux -L ccbench-aux kill-server 2>/dev/null || true
-tmux -L ccbench-aux new-session -d -s aux \
-  "cd $HOME/ccbench/repo && PATH=$VENV/bin:$PATH HF_HUB_OFFLINE=1 PYTHONPATH=$HOME/ccbench/repo \
-     $VENV/bin/python -m ccbench.aux_service.server --port 8100 --preload $PRELOAD \
-     > $HOME/ccbench/aux.log 2>&1" \
-  </dev/null >/dev/null 2>&1
-echo "started aux service, log: $HOME/ccbench/aux.log"
+NAME=$1
+case "$NAME" in
+  aux)    VENV="$HOME/ccbench/aux-venv";    PORT=8100; PRELOAD=lcz ;;
+  pruner) VENV="$HOME/ccbench/pruner-venv"; PORT=8101; PRELOAD=pruner ;;
+  *) echo "unknown service $NAME"; exit 1 ;;
+esac
+tmux -L "ccbench-$NAME" kill-server 2>/dev/null || true
+tmux -L "ccbench-$NAME" new-session -d -s "$NAME"   "cd $HOME/ccbench/repo && PATH=$VENV/bin:$PATH HF_HUB_OFFLINE=1 PYTHONPATH=$HOME/ccbench/repo      $VENV/bin/python -m ccbench.aux_service.server --port $PORT --preload $PRELOAD      > $HOME/ccbench/$NAME.log 2>&1"   </dev/null >/dev/null 2>&1
+echo "started $NAME service on :$PORT, log: $HOME/ccbench/$NAME.log"

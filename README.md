@@ -55,7 +55,7 @@ agent host (x86-64, Docker)                          GPU host (DGX Spark)
 
 - **GPU host:** an NVIDIA GPU with Docker, the NVIDIA container toolkit and Python 3, reachable over SSH (`CCBENCH_SPARK_SSH`, default `dgx-spark`).
   - The Hugging Face cache must contain `nvidia/Qwen3.8-27B-NVFP4`, `nvidia/Gemma-4-26B-A4B-NVFP4`, `ayanami-kitasan/code-pruner`, `Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int4`, and `Qwen/Qwen2.5-Coder-0.5B-Instruct`.
-  - vLLM 0.27.1 runs from `~/ccbench/vllm-venv` and the compressor service from `~/ccbench/aux-venv`; `scripts/spark/*-requirements.txt` list their exact versions.
+  - vLLM 0.27.1 runs from `~/ccbench/vllm-venv`, LongCodeZip (GPTQ scorer) from `~/ccbench/aux-venv` and SWE-Pruner from `~/ccbench/pruner-venv`; they need different transformers versions. `scripts/spark/*-requirements.txt` list their exact versions.
 - **Agent host:** Linux x86-64 with Docker and [uv](https://docs.astral.sh/uv/). CPU energy needs readable RAPL counters. The harness also runs on Windows or macOS with Docker Desktop, but without CPU energy.
 
 ## How to run

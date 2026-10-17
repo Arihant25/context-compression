@@ -20,7 +20,9 @@ SPARK_SSH = os.environ.get("CCBENCH_SPARK_SSH", "dgx-spark")
 # The proxy reaches the Spark through SSH tunnels (see scripts/tunnels.sh) so
 # the same URLs work from any agent host regardless of campus firewalls.
 VLLM_URL = os.environ.get("CCBENCH_VLLM_URL", "http://127.0.0.1:18000")
-AUX_URL = os.environ.get("CCBENCH_AUX_URL", "http://127.0.0.1:18100")
+AUX_URL = os.environ.get("CCBENCH_AUX_URL", "http://127.0.0.1:18100")  # LongCodeZip (aux-venv)
+# SWE-Pruner needs transformers 4.57 while LongCodeZip's GPTQ path needs 5.x: separate service
+PRUNER_URL = os.environ.get("CCBENCH_PRUNER_URL", "http://127.0.0.1:18101")
 ZEUS_URL = os.environ.get("CCBENCH_ZEUS_URL", "http://127.0.0.1:18200")  # Zeus energy service
 PROXY_PORT = int(os.environ.get("CCBENCH_PROXY_PORT", "19000"))
 # How task containers reach the proxy on the agent host.

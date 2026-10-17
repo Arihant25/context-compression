@@ -105,6 +105,14 @@ def push_code() -> None:
     tar.wait()
 
 
+def _listening(port: int) -> bool:
+    import socket
+
+    with socket.socket() as s:
+        s.settimeout(2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
 def _up(url: str) -> bool:
     try:
         return httpx.get(url, timeout=5).status_code == 200
@@ -140,13 +148,17 @@ class Tunnel:
         with self._lock:
             self._ensure()
 
+    PORTS = (C.VLLM_URL, C.AUX_URL, C.PRUNER_URL, C.ZEUS_URL)
+
     def _ensure(self) -> None:
-        if _up(f"{C.ZEUS_URL}/now"):  # ours, or one left by an earlier session
+        # healthy = Zeus answers and every forward is listening (ours, or an earlier session's)
+        if _up(f"{C.ZEUS_URL}/now") and all(_listening(httpx.URL(u).port) for u in self.PORTS):
             return
         if self.proc:
             self.proc.kill()
         fwd = []
-        for local, remote in ((C.VLLM_URL, 8000), (C.AUX_URL, 8100), (C.ZEUS_URL, 8200)):
+        for local, remote in ((C.VLLM_URL, 8000), (C.AUX_URL, 8100), (C.PRUNER_URL, 8101),
+                              (C.ZEUS_URL, 8200)):
             fwd += ["-L", f"{httpx.URL(local).port}:127.0.0.1:{remote}"]
         self.proc = subprocess.Popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
                                       "-o", "ExitOnForwardFailure=yes", *fwd, C.SPARK_SSH],
@@ -189,15 +201,29 @@ def ensure_model(model: str, log: "RunLog") -> bool:
     raise TimeoutError(f"vLLM did not come up for {model}")
 
 
-def ensure_aux(needed: bool) -> bool:
-    if not needed or _up(f"{C.AUX_URL}/health"):
+AUX_SERVICES = {  # method -> (service name, local URL, preload)
+    "longcodezip": ("aux", C.AUX_URL, "lcz"),
+    "swe_pruner": ("pruner", C.PRUNER_URL, "pruner"),
+}
+
+
+def ensure_aux(method: str) -> bool:
+    """Start the compressor service a method needs; returns True if it was started."""
+    if method not in AUX_SERVICES:
         return False
-    ssh("bash ~/ccbench/repo/scripts/spark/aux_serve.sh")
+    name, url, preload = AUX_SERVICES[method]
+    if _up(f"{url}/health"):
+        return False
+    ssh(f"bash ~/ccbench/repo/scripts/spark/aux_serve.sh {name}")
     for _ in range(360):
-        if _up(f"{C.AUX_URL}/health"):
+        if _up(f"{url}/health"):
             return True
+        alive = ssh(f"tmux -L ccbench-{name} has-session 2>/dev/null && echo yes", check=False).stdout.strip()
+        if alive != "yes":
+            tail = ssh(f"tail -40 ~/ccbench/{name}.log", check=False).stdout
+            raise RuntimeError(f"{name} service exited during startup:\n{tail}")
         time.sleep(10)
-    raise TimeoutError("aux compressor service did not come up")
+    raise TimeoutError(f"{name} compressor service did not come up")
 
 
 def clock_offset() -> float:
@@ -449,8 +475,13 @@ def cmd_run(a: argparse.Namespace) -> None:
     try:
         for i, t in enumerate(todo, 1):
             tunnel.ensure()
-            loaded = ensure_model(t.model, log)
-            loaded |= ensure_aux(t.condition.method in ("swe_pruner", "longcodezip"))
+            try:
+                loaded = ensure_model(t.model, log)
+                loaded |= ensure_aux(t.condition.method)
+            except Exception as e:  # a service that will not start fails this trial, not the run
+                log.event("trial_error", trial_id=t.id, attempt=0, error=f"service: {e!r}"[:2000])
+                print(f"    ERROR service: {e!r}", flush=True)
+                continue
             if loaded:  # let the GPU settle after a load before measuring idle power
                 time.sleep(C.COOLDOWN_S)
             print(f"[orchestrate] ({i}/{len(todo)}) {t.id}", flush=True)

@@ -116,10 +116,13 @@ class Method:
         return (choice.get("message") or {}).get("content") or "", usage
 
     def aux(self, path: str, payload: dict, kind: str) -> dict:
-        """Blocking call to the auxiliary compressor service on the Spark."""
+        """Blocking call to an auxiliary compressor service on the Spark."""
+        from ccbench.config import PRUNER_URL
+
+        base = PRUNER_URL if path.startswith("/swe_pruner") else self.ctx.aux_url
         t0 = time.time()
         try:
-            r = self._http.post(f"{self.ctx.aux_url}{path}", json=payload)
+            r = self._http.post(f"{base}{path}", json=payload)
             r.raise_for_status()
             data = r.json()
         except Exception as e:
