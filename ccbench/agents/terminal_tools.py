@@ -25,7 +25,9 @@ export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR
 command -v curl >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates; }
 BIN=/usr/local/bin; T=$(mktemp -d); mkdir -p "$HOME/.config/opencode/plugins"
 glibc_ok() { v=$(ldd --version 2>&1 | head -1 | grep -oE '[0-9]+\.[0-9]+$' || echo 0); [ "$(printf '%s\n' 2.39 "$v" | sort -V | head -1)" = 2.39 ]; }
-cargo_fallback() { apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config >/dev/null; curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null; "$HOME/.cargo/bin/cargo" install --locked "$1" --root /usr/local; }
+# Builds in an isolated, current stable toolchain under /opt so the task image's own
+# Rust installation (part of the environment under test) is never modified.
+cargo_fallback() { apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config >/dev/null; export RUSTUP_HOME=/opt/ccbench-rustup CARGO_HOME=/opt/ccbench-cargo; curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path >/dev/null; /opt/ccbench-cargo/bin/cargo install --locked "$1" --root /usr/local; }
 '''
 
 # Saves whatever mcp/plugin entries the tool wrote into opencode.json.
