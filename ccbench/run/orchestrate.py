@@ -490,6 +490,21 @@ def start_proxy(run_dir: Path) -> tuple[subprocess.Popen | None, str]:
     raise RuntimeError("proxy did not start; see proxy.log")
 
 
+def wait_for_tunnel(tunnel: Tunnel, log: "RunLog", max_s: float = 1800) -> None:
+    """Ride out network outages between trials instead of aborting the run."""
+    t0 = time.time()
+    while True:
+        try:
+            tunnel.ensure()
+            return
+        except Exception as e:
+            if time.time() - t0 > max_s:
+                raise
+            log.event("tunnel_down", error=repr(e)[:300])
+            print(f"[tunnel] down ({e!r}); retrying in 30 s", flush=True)
+            time.sleep(30)
+
+
 def start_spark_services() -> Tunnel:
     push_code()
     out = ssh("bash ~/ccbench/repo/scripts/spark/zeus_serve.sh", check=False)
@@ -543,7 +558,7 @@ def cmd_run(a: argparse.Namespace) -> None:
     log.event("run_start", plan=a.plan, n=len(plan), todo=len(todo), cpu_energy=cpu.enabled)
     try:
         for i, t in enumerate(todo, 1):
-            tunnel.ensure()
+            wait_for_tunnel(tunnel, log)
             try:
                 loaded = ensure_model(t.model, log)
                 loaded |= ensure_aux(t.condition.method)
@@ -555,7 +570,7 @@ def cmd_run(a: argparse.Namespace) -> None:
                 time.sleep(C.COOLDOWN_S)
             print(f"[orchestrate] ({i}/{len(todo)}) {t.id}", flush=True)
             for attempt in range(1, MAX_ATTEMPTS + 1):
-                tunnel.ensure()
+                wait_for_tunnel(tunnel, log)
                 try:
                     r = run_trial(t, run_dir, log, proxy_url, cpu)
                 except Exception as e:
