@@ -16,6 +16,7 @@ Caveats recorded for the paper:
     Code hook).
   * LeanCTX's shell aliases reach OpenCode's bash tool through BASH_ENV, as
     its README describes for OpenCode.
+  * tokenjuice runs with TOKENJUICE_STATS=0 (see TOOL_ENV).
 """
 
 from __future__ import annotations
@@ -122,4 +123,8 @@ TOOL_INSTALL = {k: v + _SAVE for k, v in TOOL_INSTALL.items()}
 # Extra environment for the agent process, per tool.
 TOOL_ENV: dict[str, dict[str, str]] = {
     "leanctx": {"BASH_ENV": "/tmp/ccbench_bash_env"},
+    # tokenjuice 0.8.5's local usage-stats writer calls Dir.close().catch(), which throws
+    # under Bun (OpenCode's runtime) and turns every bash result into a tool error.
+    # Stats are local telemetry only; disabling them leaves compaction unchanged.
+    "tokenjuice": {"TOKENJUICE_STATS": "0"},
 }
