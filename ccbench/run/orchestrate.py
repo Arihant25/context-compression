@@ -333,7 +333,9 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
     (trial_dir / "gpu_power.json").write_text(json.dumps(zeus_timeline(win[0] - 1, win[1] + 1, off)))
 
     reward = reward_of(hr)
-    censored = summary.get("censored") or CENSOR_EXCEPTIONS.get(exc_type or "")
+    censored = (summary.get("censored") or CENSOR_EXCEPTIONS.get(exc_type or "")
+                # harnesses with their own step limit (mini-swe-agent) stop at the cap cleanly
+                or ("max_turns" if metrics["turns"] >= C.MAX_TURNS else None))
     result = {
         "trial_id": t.id, "harness": t.harness, "model": t.model, "benchmark": t.benchmark,
         "task": t.task,
