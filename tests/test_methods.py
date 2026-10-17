@@ -95,10 +95,12 @@ def test_swe_pruner_schema_and_strip(ctx, monkeypatch):
     hist = [{"role": "user", "content": "task"}, {**msg, "tool_calls": clean["tool_calls"]},
             {"role": "tool", "tool_call_id": "x1", "content": "x" * 5000}]
     out = m.compress(hist)
-    assert out[2]["content"] == "def add(a, b): ..."
+    # SWE-Pruner's evaluation guidance is added as a system prompt (none existed here)
+    assert out[0]["role"] == "system" and "context_focus_question" in out[0]["content"]
+    assert out[3]["content"] == "def add(a, b): ..."
     assert seen["query"] == "Where is add() defined?"
     # the question is shown to the model in its own past call, as upstream keeps it
-    assert json.loads(out[1]["tool_calls"][0]["function"]["arguments"])[PARAM] == "Where is add() defined?"
+    assert json.loads(out[2]["tool_calls"][0]["function"]["arguments"])[PARAM] == "Where is add() defined?"
     # cached: aux not called again
     seen.clear()
     m.compress(hist)

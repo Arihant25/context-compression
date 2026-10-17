@@ -1,6 +1,6 @@
 """SWE-Pruner (Wang et al., 2026): goal-conditioned line pruning by a 0.6B skimmer.
 
-Follows the official OpenHands integration (swe-pruner/examples/
+Follows the official integrations (swe-pruner/examples/
 tool_utils_openhands.py): read-type tools gain an optional
 ``context_focus_question`` argument with the upstream description, and the
 bash tool description gets upstream's usage guidance appended verbatim. When
@@ -56,6 +56,44 @@ Use `context_focus_question` to filter large command outputs for relevant inform
 **IMPORTANT:** With pruner enabled, prefer `cat -n` or `nl -ba` with context_focus_question to see line numbers. Then you can use `sed` without filtering for more detailed context since you have line number information.
 
 **IMPORTANT:** If the command output is small and important like `ls`, just leave context_focus_question blank.
+"""
+
+
+# From SWE-Pruner's SWE-bench evaluation config
+# (downstream_eval/multi_turn/swebench/mini-swe-agent--with-pruning/templates/pruner.yaml):
+# the "Context Focus Question" section of system_template and the pruner-specific workflow
+# hints of instance_template, verbatim except that the question is a tool-call argument
+# here (their text-format agent wrote it in a tag after the bash block). Marked [adapted].
+SYSTEM_GUIDANCE = """
+## Context Focus Question (Optional)
+
+The `context_focus_question` is an optional field that helps filter large command outputs to show only relevant information.
+
+**Question requirements:**
+- question **MUST be a complete, self-contained question** (not keywords or phrases)
+- question should be specific enough to filter effectively
+- questions should **NOT** contain file-level info (e.g., filenames, line numbers), as the filter model only processes direct command output. For such info, use tools like grep/sed and leave the question blank.
+- [adapted] question should be given as the `context_focus_question` argument of the same tool call (bash or read) whose output it filters
+
+### Examples of a good context_focus_question:
+- Find where the [some logic] is implemented in the [some class/function]?
+- Given [some background], [some problem]?
+- Locate the [some logic]?
+- How can the code implement [some feature]?
+- [some combination of the above, like background + origin problem + current purpose + specific attention area]
+
+### Examples of a bad context_focus_question:
+- load_raw function (too vague)
+- lines 50-100 of data_loader.py (contains file-level info)
+- fix the bug in rwkv6.py (too vague)
+
+Gives some context for the query is better for more effective filtering.
+
+## Recommended Workflow (pruner)
+- Analyze the codebase by finding and reading relevant files (with context_focus_question for large outputs like read a whole file)
+**HINT**: since we have pruner enabled, prefer reading files fully instead of using grep/find first
+**ATTENTION**: pruned code might miss some details, so its **highly recommend** to use `cat -n` or `nl -ba` command with context_focus_question, so you can see the line numbers. If you looked the filtered output and need more context, you can always use `sed` without context_focus_question to read more lines before/after the relevant lines.
+- [adapted] If you set a context_focus_question, the output will be filtered accordingly; for output that need not be filtered (e.g. `ls`), leave it out.
 """
 
 
@@ -133,8 +171,17 @@ class SwePruner(ObservationCompressor):
             out[i] = {**m, "tool_calls": new_tcs}
         return out
 
+    def _with_guidance(self, messages: list[dict]) -> list[dict]:
+        """Append the evaluation's focus-question guidance to the system prompt."""
+        out = list(messages)
+        if out and out[0].get("role") == "system":
+            out[0] = M.set_text(out[0], M.get_text(out[0]).rstrip() + "\n" + SYSTEM_GUIDANCE)
+        else:
+            out.insert(0, {"role": "system", "content": SYSTEM_GUIDANCE.strip()})
+        return out
+
     def compress(self, messages: list[dict]) -> list[dict]:
-        return self._reinsert_questions(super().compress(messages))
+        return self._with_guidance(self._reinsert_questions(super().compress(messages)))
 
     def compress_one(self, r: M.ToolResult, messages: list[dict]) -> str | None:
         q = self.questions.get(r.call_id)
