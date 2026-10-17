@@ -32,6 +32,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,8 +117,30 @@ class Tunnel:
 
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+
+    def watch(self, interval_s: float = 5.0) -> None:
+        """Re-establish the tunnel within seconds if it drops mid-trial (a dead tunnel
+        would surface as agent errors and be misrecorded as an agent crash)."""
+        def loop() -> None:
+            while not self._stop.wait(interval_s):
+                try:
+                    self.ensure()
+                except Exception as e:
+                    print(f"[tunnel] reconnect failed: {e!r}", flush=True)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self.proc:
+            self.proc.terminate()
 
     def ensure(self) -> None:
+        with self._lock:
+            self._ensure()
+
+    def _ensure(self) -> None:
         if _up(f"{C.ZEUS_URL}/now"):  # ours, or one left by an earlier session
             return
         if self.proc:
@@ -379,6 +402,7 @@ def start_spark_services() -> Tunnel:
         raise RuntimeError(f"Zeus service failed to start:\n{out.stdout}\n{out.stderr}")
     tunnel = Tunnel()
     tunnel.ensure()
+    tunnel.watch()
     return tunnel
 
 
@@ -431,6 +455,7 @@ def cmd_run(a: argparse.Namespace) -> None:
                 time.sleep(C.COOLDOWN_S)
             print(f"[orchestrate] ({i}/{len(todo)}) {t.id}", flush=True)
             for attempt in range(1, MAX_ATTEMPTS + 1):
+                tunnel.ensure()
                 try:
                     r = run_trial(t, run_dir, log, proxy_url, cpu)
                 except Exception as e:
@@ -447,8 +472,7 @@ def cmd_run(a: argparse.Namespace) -> None:
         log.event("run_end")
         if proxy:
             proxy.terminate()
-        if tunnel.proc:
-            tunnel.proc.terminate()
+        tunnel.close()
 
 
 def main() -> None:
