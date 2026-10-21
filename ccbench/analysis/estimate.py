@@ -24,9 +24,7 @@ from ccbench import config as C
 def load(run_dir: Path) -> tuple[list[dict], list[dict]]:
     results = [json.loads(p.read_text(encoding="utf-8"))
                for p in sorted((run_dir / "trials").glob("*/result.json"))]
-    for r in results:  # turn-cap censoring for results written before it was detected
-        if not r.get("censored") and r["metrics"]["turns"] >= C.MAX_TURNS:
-            r["censored"], r["resolved"] = "max_turns", False
+    results = [r for r in results if r["benchmark"] in C.BENCHMARKS]  # current design only
     events_path = run_dir / "events.jsonl"
     events = ([json.loads(x) for x in events_path.read_text(encoding="utf-8").splitlines() if x.strip()]
               if events_path.exists() else [])

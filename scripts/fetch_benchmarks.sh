@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Clone the two benchmarks at the commits the study pins (see ccbench/config.py).
+# Fetch the two benchmarks at the versions the study pins (see ccbench/config.py).
 set -euo pipefail
 cd "$(dirname "$0")/../third_party" 2>/dev/null || { mkdir -p "$(dirname "$0")/../third_party"; cd "$(dirname "$0")/../third_party"; }
 fetch() {  # <dir> <repo> <commit>
@@ -11,4 +11,4 @@ fetch() {  # <dir> <repo> <commit>
   echo "$1 @ $(git -C "$1" rev-parse --short HEAD)"
 }
 fetch terminal-bench-2-1 https://github.com/harbor-framework/terminal-bench-2-1 7131e4375048a0e408a8fb404b5f499d726b695b
-fetch deep-swe https://github.com/datacurve-ai/deep-swe 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea
+cd .. && uv run python -m ccbench.run.fetch_swerebench  # SWE-rebench, Jun 2026 slice (digest-checked)

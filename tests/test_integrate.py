@@ -54,3 +54,11 @@ def test_missing_orig_tokens_disables_ratio():
     recs = [dict(RECS[0], orig_prompt_tokens=None)]
     out = I.summarise_trial(recs, _const_power(1.0), (100, 110), idle_w=None)
     assert out["orig_tokens_missing"] == 1 and out["compression_ratio"] is None
+
+
+def test_retried_attempts_are_their_own_phase():
+    recs = [dict(RECS[1], upstream_retries=[{"start": 115.0, "end": 119.0, "error": "x", "cpu_j": 1.0}])]
+    ph = I.phase_intervals(recs, (110.0, 130.0))
+    assert ph["retry"] == [(115.0, 119.0)] and ph["infer"] == [(120, 125)]
+    assert I.duration(ph["compress"] + ph["infer"] + ph["retry"] + ph["other"]) == 20.0
+    assert I.subtract(ph["retry"], ph["other"]) == ph["retry"]  # disjoint from "other"

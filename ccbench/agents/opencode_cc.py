@@ -15,11 +15,34 @@ from __future__ import annotations
 
 from typing import Any
 
+import shlex
+
 from harbor.agents.installed.opencode import OpenCode, OpenCodeOptions
 from harbor.environments.base import BaseEnvironment
+from harbor.models.agent.context import AgentContext
 
-from ccbench.agents.terminal_tools import MERGE_TOOL_CONFIG, TOOL_ENV, TOOL_INSTALL
-from ccbench.config import MAX_OUTPUT_TOKENS, MODELS
+from ccbench.agents.terminal_tools import MERGE_TOOL_CONFIG, TOOL_ENV, TOOL_INSTALL, TOOL_STATS
+from ccbench.config import HARNESSES, MAX_OUTPUT_TOKENS, MODELS
+
+OPENCODE_VERSION = HARNESSES["opencode"].version
+
+TOOL_STATS_FILE = "ccbench-tool-stats.txt"  # in the agent log dir (mounted on the host)
+
+# State of the repository in the task's working directory (empty outside a git repo):
+# HEAD, working-tree and index changes, and untracked and ignored files.
+REPO_STATE = ('{{ git rev-parse HEAD 2>/dev/null || true; git status --porcelain --ignored '
+              '--untracked-files=all 2>/dev/null || true; }} > {out}')
+
+XDG_CONFIG_LINK = (
+    'mkdir -p "$HOME/.config/opencode"; X="${XDG_CONFIG_HOME:-$HOME/.config}"; '
+    'if [ "$(cd "$X" 2>/dev/null && pwd -P)" != "$(cd "$HOME/.config" && pwd -P)" ]; then '
+    'mkdir -p "$X"; '
+    # OpenCode's own install check (`opencode --version`) already created it: merge
+    # its contents (no clobbering) before replacing it with the link
+    'if [ -d "$X/opencode" ] && [ ! -L "$X/opencode" ]; then '
+    'cp -an "$X/opencode/." "$HOME/.config/opencode/" && rm -rf "$X/opencode"; fi; '
+    'ln -sfn "$HOME/.config/opencode" "$X/opencode"; fi'
+)
 
 
 class OpenCodeCCOptions(OpenCodeOptions):
@@ -78,13 +101,62 @@ class OpenCodeCC(OpenCode):
         super().__init__(*args, opencode_config=overlay, **kwargs)
 
     async def install(self, environment: BaseEnvironment) -> None:
-        await super().install(environment)
+        # Harbor's install always re-downloads the nvm installer, so every trial would
+        # need the internet just to start. When the image already has exactly the pinned
+        # OpenCode (prebaked by ccbench.run.prebake with Harbor's own steps), that step
+        # is skipped; otherwise Harbor installs as usual.
+        try:
+            await self.exec_as_agent(environment, command=(
+                '[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; '
+                f'[ "$(opencode --version 2>/dev/null)" = "{OPENCODE_VERSION}" ]'))
+            prebaked = True
+        except Exception:  # noqa: BLE001 - not prebaked (or a different version)
+            prebaked = False
+        if prebaked:
+            await self.ensure_system_dependencies(
+                environment, ("curl", "bash", "coreutils", "nodejs", "npm"))
+        else:
+            await super().install(environment)
+        # Harbor writes ~/.config/opencode, but OpenCode reads $XDG_CONFIG_HOME/opencode;
+        # some task images (SWE-rebench) set XDG_CONFIG_HOME elsewhere. Point that
+        # location at the same directory rather than changing the agent's environment.
+        await self.exec_as_agent(environment, command=XDG_CONFIG_LINK)
         if self._terminal_tool:
             script = TOOL_INSTALL[self._terminal_tool]
+            # Guard: the tool install must not change the task's repository (it would alter
+            # what the agent reads and what is graded). A change fails the install, so the
+            # trial is invalid and retried rather than recorded.
+            await self.exec_as_agent(environment, command=REPO_STATE.format(out="/tmp/ccbench-repo-before"))
             await self.exec_as_agent(
                 environment,
                 command="[ -f ~/.nvm/nvm.sh ] && . ~/.nvm/nvm.sh; " + script,
             )
+            await self.exec_as_agent(environment, command=(
+                REPO_STATE.format(out="/tmp/ccbench-repo-after")
+                + "; cmp -s /tmp/ccbench-repo-before /tmp/ccbench-repo-after || "
+                "{ echo 'ccbench: terminal-tool install modified the task repository:' >&2; "
+                "diff /tmp/ccbench-repo-before /tmp/ccbench-repo-after >&2; exit 1; }"))
+
+    async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
+        try:
+            await super().run(instruction, environment, context)
+        finally:  # also after a timeout: record what the terminal tool handled
+            cmd = TOOL_STATS.get(self._terminal_tool or "")
+            if cmd:
+                out = shlex.quote(f"{self.environment_logs_dir.as_posix()}/{TOOL_STATS_FILE}")
+                # the tools write their records under the XDG dirs Harbor gives OpenCode
+                # (OpenCode.run); read them back with the same values
+                xdg = self.environment_logs_dir / "opencode"
+                env = {"XDG_DATA_HOME": (xdg / "xdg-data").as_posix(),
+                       "XDG_STATE_HOME": (xdg / "xdg-state").as_posix(),
+                       **TOOL_ENV.get(self._terminal_tool or "", {})}
+                try:
+                    await self.exec_as_agent(
+                        environment, timeout_sec=60, env=env,
+                        command=f'[ -f ~/.nvm/nvm.sh ] && . ~/.nvm/nvm.sh; export NO_COLOR=1; '
+                                f'{{ {cmd}; }} > {out} 2>&1 || true')
+                except Exception:  # noqa: BLE001 - a missing record must not fail the trial
+                    pass
 
     def _build_register_config_command(self) -> str | None:
         cmd = super()._build_register_config_command()

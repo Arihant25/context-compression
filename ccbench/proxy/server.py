@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -36,6 +37,8 @@ from ccbench.energy.cpu import CpuMeter
 from ccbench.proxy import messages as M
 from ccbench.proxy.methods import Method, MethodContext, build
 
+log = logging.getLogger("ccbench.proxy")
+
 app = FastAPI(title="ccbench proxy")
 _client: httpx.AsyncClient | None = None
 _cpu: CpuMeter | None = None
@@ -44,7 +47,7 @@ _cpu: CpuMeter | None = None
 def http() -> httpx.AsyncClient:
     global _client
     if _client is None:
-        _client = httpx.AsyncClient(timeout=httpx.Timeout(3600.0, connect=10.0))
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(3600.0, connect=10.0, read=C.UPSTREAM_STALL_S))
     return _client
 
 
@@ -69,6 +72,7 @@ class Trial:
     censored: str | None = None
     errors: int = 0
     transport_errors: int = 0  # proxy <-> vLLM failures (infrastructure, not agent behaviour)
+    upstream_retries: int = 0  # transient link failures retried transparently
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     inflight: set = field(default_factory=set)  # running _handle tasks
     gap_open: bool = False  # a CPU window is open between a response and the next request
@@ -100,6 +104,8 @@ async def register(req: Request) -> dict:
     tid, method_name, model_key = b["trial_id"], b["method"], b["model"]
     if tid in TRIALS:  # stale registration from an interrupted attempt: discard it
         await _finish(tid, accept=False)
+    for key in (f"{tid}:trial", f"{tid}:gap"):  # windows left open by a failed finish
+        cpu().discard(key)
     trial_dir, run_dir = Path(b["trial_dir"]), Path(b["run_dir"])
     trial_dir.mkdir(parents=True, exist_ok=True)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -111,6 +117,16 @@ async def register(req: Request) -> dict:
     TRIALS[tid] = Trial(tid, method_name, spec, trial_dir, method, b.get("meta", {}))
     cpu().begin(f"{tid}:trial")
     return {"ok": True, "trial_id": tid}
+
+
+@app.get("/admin/trials/{tid}")
+async def status(tid: str) -> dict:
+    """Read-only view used to classify the trial before finish() decides acceptance."""
+    t = TRIALS.get(tid)
+    if t is None:
+        raise HTTPException(404, f"unknown trial {tid}")
+    return {"trial_id": tid, "turns": t.turn, "censored": t.censored,
+            "transport_errors": t.transport_errors}
 
 
 @app.post("/admin/trials/{tid}/finish")
@@ -133,11 +149,17 @@ async def _finish(tid: str, accept: bool) -> dict:
         if t.gap_open:  # the trailing gap is setup/verification time, not agent time
             cpu().end(f"{tid}:gap")
             t.gap_open = False
-        summary = await asyncio.to_thread(t.method.finish, accept)
+        method_error = None
+        try:
+            summary = await asyncio.to_thread(t.method.finish, accept)
+        except Exception as e:  # noqa: BLE001 - reported; the orchestrator invalidates the trial
+            summary, method_error = None, repr(e)[:2000]
+            log.exception("method %s failed to finish trial %s", t.method_name, tid)
     out = {"trial_id": tid, "method": t.method_name, "turns": t.turn, "calls": t.calls,
            "censored": t.censored, "errors": t.errors, "transport_errors": t.transport_errors,
-           "accepted": accept, "cpu_gap_j": round(t.cpu_gap_j, 3) if t.cpu_gap_j is not None else None,
-           "cpu_trial_j": cpu().end(f"{tid}:trial"), "method_stats": summary}
+           "upstream_retries": t.upstream_retries, "accepted": accept, "cpu_gap_j": round(t.cpu_gap_j, 3) if t.cpu_gap_j is not None else None,
+           "cpu_trial_j": cpu().end(f"{tid}:trial"), "method_stats": summary,
+           "method_error": method_error}
     (t.trial_dir / "proxy_summary.json").write_text(json.dumps(out, indent=2))
     return out
 
@@ -326,12 +348,6 @@ async def _handle_locked(t: Trial, body: dict, t_recv: float, tid: str, is_agent
         t.calls += 1
         if is_agent:
             t.turn += 1
-            if t.turn > C.MAX_TURNS:
-                t.censored = t.censored or "max_turns"
-                t.log({"trial_id": tid, "kind": "cap", "turn": t.turn, "t_recv": t_recv})
-                if t.turn > C.MAX_TURNS + 1:  # harness kept going (e.g. format-error retry)
-                    return ("error", 400, "turn cap reached")
-                return ("ok", {"role": "assistant", "content": "Turn limit reached. Stopping."}, "stop", {})
 
         orig_body, orig = body, body.get("messages") or []
         key = f"{tid}:{t.calls}"
@@ -362,30 +378,45 @@ async def _handle_locked(t: Trial, body: dict, t_recv: float, tid: str, is_agent
             "sent_chars": sum(len(M.get_text(m)) for m in messages),
         }
         up = _upstream_body(t, body, messages)
-        cpu().begin(f"{key}:i")
-        i0 = time.time()
-        try:
-            res = await _stream_upstream(up)
-        except (httpx.HTTPError, OSError) as e:
-            # vLLM unreachable or the stream broke (e.g. tunnel drop): log it so the
-            # partial inference is accounted, and give the turn back to the agent.
-            rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"),
-                       error={"status": 502, "body": f"upstream transport error: {e!r}"[:2000]})
-            t.errors += 1
-            t.transport_errors += 1
-            if is_agent:
-                t.turn -= 1
-            t.log(rec)
-            return ("error", 502, f"upstream transport error: {e!r}")
-        except asyncio.CancelledError:
+        retries: list[dict] = []
+        give_up = time.time() + C.UPSTREAM_RETRY_S
+        while True:
+            cpu().begin(f"{key}:i")
+            i0 = time.time()
+            try:
+                res = await _stream_upstream(up)
+                break
+            except (httpx.HTTPError, OSError) as e:
+                transient = not isinstance(e, httpx.ReadTimeout)  # a stall means a wedged engine
+                if transient and time.time() < give_up:
+                    # link failure: resend the identical request (the agent sees nothing;
+                    # this attempt's time is logged as its own phase, not as inference)
+                    retries.append({"start": i0, "end": time.time(), "error": repr(e)[:300],
+                                    "cpu_j": cpu().end(f"{key}:i")})
+                    await asyncio.sleep(min(30.0, 2.0 ** len(retries)))
+                    continue
+                # vLLM unreachable for too long, or stalled: log it so the partial
+                # inference is accounted, and give the turn back to the agent.
+                rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"),
+                           upstream_retries=retries,
+                           error={"status": 502, "body": f"upstream transport error: {e!r}"[:2000]})
+                t.errors += 1
+                t.transport_errors += 1
+                if is_agent:
+                    t.turn -= 1
+                t.log(rec)
+                return ("error", 502, f"upstream transport error: {e!r}")
+            except asyncio.CancelledError:
             # client went away mid-generation: vLLM aborts with the closed stream;
             # keep the record so the partial inference energy is still accounted
-            rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"),
-                       aborted="client_disconnected")
-            t.errors += 1
-            t.log(rec)
-            raise
-        rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"))
+                rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"),
+                           upstream_retries=retries, aborted="client_disconnected")
+                t.errors += 1
+                t.log(rec)
+                raise
+        rec.update(infer_start=i0, infer_end=time.time(), cpu_infer_j=cpu().end(f"{key}:i"),
+                   upstream_retries=retries)
+        t.upstream_retries += len(retries)
 
         if "error" in res:
             t.errors += 1

@@ -143,29 +143,50 @@ def all_conditions(harness: str = "opencode") -> list[Condition]:
 @dataclass(frozen=True)
 class BenchmarkSpec:
     key: str
-    repo: str  # benchmark tasks are run from a pinned local clone (scripts/fetch_benchmarks.sh)
-    commit: str
-    strata_field: str  # task.toml [metadata] key used for stratification
+    source: str  # where the tasks come from (git repo, or Harbor registry dataset)
+    pin: str  # git commit, or sha256 content digest of the selected task directories
+    strata_field: str  # task metadata key used for stratification
     local_tasks_dir: str  # relative to third_party/
+    cluster_field: str | None = None  # spread draws across this field within a stratum
+    window: tuple[str, str] | None = None  # task creation window [from, to) UTC
+    instruction_suffix: str = ""  # appended to every task's instruction.md
 
     def task_dir(self, task: str) -> Path:
         return ROOT / "third_party" / self.local_tasks_dir / task
 
 
+# The SWE-rebench leaderboard's task rules, verbatim from its system prompt (Badertdinov
+# et al., App. I); its submit command is scaffold-specific and left out. Both harnesses
+# receive them, so the comparison between conditions is unaffected.
+SWE_REBENCH_RULES = """
+
+## Rules
+
+- UNDER NO CIRCUMSTANCES should you modify existing tests or add new tests to the repository. If existing tests break because they need to be updated to reflect the changes you made, just ignore it. Evaluation system will not take it into account.
+- Note that the environment does NOT support interactive session commands that expect user input (e.g. vim).
+- Do not ask any questions to the environment, it's an automated system that can only execute your commands.
+"""
+
+# Tasks run from pinned local copies: scripts/fetch_benchmarks.sh
 BENCHMARKS: dict[str, BenchmarkSpec] = {
     "tb21": BenchmarkSpec(
         key="tb21",
-        repo="https://github.com/harbor-framework/terminal-bench-2-1",
-        commit="7131e4375048a0e408a8fb404b5f499d726b695b",
+        source="https://github.com/harbor-framework/terminal-bench-2-1",
+        pin="7131e4375048a0e408a8fb404b5f499d726b695b",
         strata_field="category",
         local_tasks_dir="terminal-bench-2-1/tasks",
     ),
-    "deepswe": BenchmarkSpec(
-        key="deepswe",
-        repo="https://github.com/datacurve-ai/deep-swe",
-        commit="0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea",
+    # SWE-rebench leaderboard tasks created after both models' release (contamination
+    # control): 42 tasks from 31 repositories, from the July 2026 snapshot.
+    "swerebench": BenchmarkSpec(
+        key="swerebench",
+        source="ibragim-badertdinov/swe-rebench-07-2026@2026-07",
+        pin="e1a7f4892cf38cd3549797d1a5c403cbaaae5967c0d6f9ee334cc202f4d03d42",
         strata_field="language",
-        local_tasks_dir="deep-swe/tasks",
+        cluster_field="repo",
+        local_tasks_dir="swe-rebench-2026-06",
+        window=("2026-06-01", "2026-07-01"),
+        instruction_suffix=SWE_REBENCH_RULES,
     ),
 }
 
@@ -177,13 +198,22 @@ SAMPLING_SEED = 20261016
 # --------------------------------------------------------------------------
 # Trial caps and procedure
 # --------------------------------------------------------------------------
-MAX_TURNS = 100
 AGENT_TIMEOUT_MULTIPLIER = 2.0
 # Agent install (Node+OpenCode / uv+mini-swe-agent) happens inside each task container
 # before the measured window; Harbor's 360 s default is too short on slow links.
 AGENT_SETUP_TIMEOUT_MULTIPLIER = 5.0
 COOLDOWN_S = 30
 MAX_OUTPUT_TOKENS = 16384
+# A model call that yields nothing for this long is a stalled server, not a slow one
+# (a full 256K-token prefill takes minutes on the Spark): the proxy aborts it as a
+# transport error, so the trial is invalid and retried instead of idling to its time limit.
+UPSTREAM_STALL_S = 900
+# Transient link failures (connection refused/reset, server disconnected) are retried by
+# the proxy for up to this long, invisibly to the agent: the response is only returned
+# once complete, so resending the identical request is safe. Retried time is its own
+# phase (not inference). Invalidating such trials instead would bias the sample towards
+# short trajectories, which are exposed to fewer link failures.
+UPSTREAM_RETRY_S = 600
 
 # --------------------------------------------------------------------------
 # Method hyper-parameters (each from the method's paper/artifact defaults)

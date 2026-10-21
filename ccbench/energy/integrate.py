@@ -57,7 +57,9 @@ def load_proxy_log(path: Path) -> list[dict]:
 def phase_intervals(records: list[dict], window: Interval) -> dict[str, list[Interval]]:
     """Mutually exclusive phases covering the agent window.
 
-    compress > infer > other. Requests of a trial are serialised by the proxy,
+    compress > infer > retry > other. ``retry`` is time spent on model calls that failed
+    on a transient link error and were resent by the proxy (infrastructure, reported
+    separately, never counted as inference). Requests of a trial are serialised by the proxy,
     so overlaps should not occur; the subtraction guarantees no joule is
     counted twice even if they do.
     """
@@ -67,8 +69,10 @@ def phase_intervals(records: list[dict], window: Interval) -> dict[str, list[Int
                      compress)
     gen = union([(e["t0"], e["t1"]) for r in calls for e in r.get("sub_events", [])
                  if e.get("kind") == "taco_gen"])
-    other = subtract([window], union(compress + infer))
-    return {"compress": compress, "infer": infer, "taco_gen": gen, "other": other,
+    retry = subtract(union([(x["start"], x["end"]) for r in calls for x in r.get("upstream_retries", [])]),
+                     union(compress + infer))
+    other = subtract([window], union(compress + infer + retry))
+    return {"compress": compress, "infer": infer, "taco_gen": gen, "retry": retry, "other": other,
             "trial": [window]}
 
 
@@ -112,6 +116,7 @@ def summarise_trial(records: list[dict], gpu_energy: EnergyFn, window: Interval,
         "cached_input_tokens": sum(((r["usage"] or {}).get("prompt_tokens_details") or {})
                                    .get("cached_tokens") or 0 for r in calls),
         "transport_errors": sum(1 for r in records if "transport error" in str(r.get("error", ""))),
+        "upstream_retries": sum(len(r.get("upstream_retries") or []) for r in records),
     }
     # Paper: compression ratio = T_in / T_comp (uncompressed / compressed input tokens)
     out["compression_ratio"] = (out["orig_input_tokens"] / out["input_tokens"]

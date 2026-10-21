@@ -17,12 +17,17 @@ Caveats recorded for the paper:
   * LeanCTX's shell hook reaches OpenCode's bash tool through BASH_ENV -> its own
     env.sh (its documented container route), with alias expansion, LEAN_CTX_AGENT=1
     and compress mode; its default track mode only records statistics.
-  * tokenjuice runs with TOKENJUICE_STATS=off (see TOOL_ENV).
+  * tokenjuice's plugin gets a one-line Bun compatibility patch (see its recipe), so
+    that its usage statistics can stay on.
 """
 
 from __future__ import annotations
 
 _PRE = r'''set -eo pipefail
+# Install from a neutral directory: Harbor runs this in the task's working directory
+# (the repository under test), and some setups (LeanCTX's) write project-level files
+# (AGENTS.md edits, LEAN-CTX.md) into the current directory, which would alter the task.
+cd "$HOME"
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1 || true
 command -v curl >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates; }
 BIN=/usr/local/bin; T=$(mktemp -d); mkdir -p "$HOME/.config/opencode/plugins"
@@ -63,7 +68,7 @@ rtk --version && test -f "$HOME/.config/opencode/plugins/rtk.ts"
 install -m755 "$(find "$T" -type f -name lean-ctx | head -1)" "$BIN/lean-ctx"
 lean-ctx init --agent opencode </dev/null
 lean-ctx init --global </dev/null || true
-LC_ENV="$(ls "$HOME"/.config/lean-ctx/env.sh 2>/dev/null || find "$HOME" -path '*lean-ctx*' -name env.sh 2>/dev/null | head -1)"
+LC_ENV="$(ls "${XDG_CONFIG_HOME:-$HOME/.config}"/lean-ctx/env.sh 2>/dev/null || find "$HOME" "${XDG_CONFIG_HOME:-$HOME}" -path '*lean-ctx*' -name env.sh 2>/dev/null | head -1)"
 test -n "$LC_ENV"
 cat > /tmp/ccbench_bash_env <<EOF
 export LEAN_CTX_AGENT=1
@@ -78,7 +83,16 @@ grep -q lean-ctx "$HOME/.config/opencode/opencode.json"* && lean-ctx --version
     "tokenjuice": _PRE + r'''npm install -g tokenjuice@0.8.5
 ln -sf "$(command -v tokenjuice)" "$BIN/tokenjuice"
 tokenjuice install opencode </dev/null
-test -f "$HOME/.config/opencode/plugins/tokenjuice.js"
+TJ="$HOME/.config/opencode/plugins/tokenjuice.js"
+test -f "$TJ"
+# Bun compatibility (OpenCode runs plugins on Bun 1.3.14): tokenjuice 0.8.5's usage-stats
+# writer calls `await directoryHandle.close().catch(...)`; Bun's Dir.close() returns
+# undefined, so `.catch` throws and every bash result becomes a tool error. Wrapping the
+# call in an async arrow makes both a returned promise and a synchronous throw a caught
+# rejection; on Node the behaviour is unchanged. Applied only to the exact pinned code.
+[ "$(grep -c 'await directoryHandle\.close()\.catch(' "$TJ")" = 2 ] || { echo "ccbench: tokenjuice plugin differs from 0.8.5; patch not applied" >&2; exit 1; }
+sed -i 's/await directoryHandle\.close()\.catch(/await (async () => directoryHandle.close())().catch(/g' "$TJ"
+[ "$(grep -c 'directoryHandle\.close()\.catch(' "$TJ")" = 0 ] && [ "$(grep -c 'await (async () => directoryHandle\.close())()\.catch(' "$TJ")" = 2 ]
 ''',
     "lowfat": _PRE + r'''if glibc_ok; then
   curl -fsSL https://github.com/zdk/lowfat/releases/download/v0.9.0/lowfat-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$T"
@@ -135,8 +149,17 @@ TOOL_INSTALL = {k: v + _SAVE for k, v in TOOL_INSTALL.items()}
 # Extra environment for the agent process, per tool.
 TOOL_ENV: dict[str, dict[str, str]] = {
     "leanctx": {"BASH_ENV": "/tmp/ccbench_bash_env"},
-    # tokenjuice 0.8.5's local usage-stats writer calls Dir.close().catch(), which throws
-    # under Bun (OpenCode's runtime) and turns every bash result into a tool error.
-    # Stats are local telemetry only; disabling them leaves compaction unchanged.
-    "tokenjuice": {"TOKENJUICE_STATS": "off"},
+}
+
+# Activation record, read from each tool's own usage log inside the container right
+# after the agent finishes (the proxy cannot see these tools: they act below the
+# agent), with the XDG dirs the agent ran with. Pare's activation is its MCP calls,
+# counted from the trajectory.
+TOOL_STATS: dict[str, str] = {
+    "rtk": "rtk gain --format json",
+    "tokf": "tokf gain --json",
+    "lowfat": "lowfat stats; lowfat stats --audit --audit-limit 10000",
+    "ztk": "ztk stats",
+    "leanctx": "lean-ctx gain --json",
+    "tokenjuice": "tokenjuice stats",
 }

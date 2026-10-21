@@ -185,7 +185,10 @@ class RuleCache:
                 json.dumps(full_cache, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
-            tmp_path.rename(self._cache_path)
+            # ccbench: os.replace has POSIX rename semantics on every platform; on
+            # Windows Path.rename fails when the target exists, so no save after the
+            # first would ever land.
+            tmp_path.replace(self._cache_path)
 
         logger.info(f"Saved {len(existing_map)} rules for '{task_category}'")
 

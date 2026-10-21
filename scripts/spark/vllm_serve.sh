@@ -8,6 +8,7 @@ cd "$HOME"  # relative paths in vLLM args (e.g. --chat-template) resolve from he
 VENV="$HOME/ccbench/vllm-venv"
 LOG="$HOME/ccbench/vllm-$NAME.log"
 tmux -L ccbench-vllm kill-server 2>/dev/null || true
+[ -f "$LOG" ] && mv "$LOG" "$LOG.$(date +%s)"  # keep the previous log (diagnosing restarts)
 # Each Spark service runs on its own tmux server (-L) so that it lives in its
 # own systemd session scope: an OOM kill in one service cannot take the others down.
 # MAX_JOBS bounds flashinfer/nvcc JIT parallelism (each cicc can use ~8 GB).

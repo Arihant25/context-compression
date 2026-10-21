@@ -5,8 +5,8 @@ Usage (built by ccbench.run.orchestrate):
       -m openai/<model_key> --ak trial_id=<id> --ak proxy_base=http://host.docker.internal:19000
 
 The packaged ``mini`` config is used unchanged except for the run limits:
-step_limit = MAX_TURNS (the paper's turn cap; mini-swe-agent exits cleanly
-when it is reached) and cost_limit disabled (local model, no prices). Sampling
+step_limit and cost_limit disabled (0 = no limit): trials are bounded only by the
+task's time limit, as for OpenCode, which has no step limit by default. Sampling
 and thinking settings are enforced by the proxy, as for OpenCode.
 """
 
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from harbor.agents.installed.mini_swe_agent import MiniSweAgent, MiniSweAgentOptions
 
-from ccbench.config import MAX_TURNS, MODELS
+from ccbench.config import MODELS
 
 
 class MiniSweAgentCCOptions(MiniSweAgentOptions):
@@ -37,5 +37,5 @@ class MiniSweAgentCC(MiniSweAgent):
                                "OPENAI_BASE_URL": url, "OPENAI_API_BASE": url,
                                # LiteLLM's openai provider reads OPENAI_API_KEY, not MSWEA_API_KEY
                                "MSWEA_API_KEY": "ccbench", "OPENAI_API_KEY": "ccbench"}
-        kwargs["config"] = {"agent": {"step_limit": MAX_TURNS, "cost_limit": 0}}
+        kwargs["config"] = {"agent": {"step_limit": 0, "cost_limit": 0}}
         super().__init__(*args, **kwargs)

@@ -1,7 +1,7 @@
 """Experiment orchestrator: one trial at a time, resumable.
 
   uv run python -m ccbench.run.orchestrate setup            # push code, start Zeus service, tunnel
-  uv run python -m ccbench.run.orchestrate run --plan pilot  # 2 tasks/benchmark, every condition, 1 rep
+  uv run python -m ccbench.run.orchestrate run --plan pilot  # 1 task/benchmark, every condition, 1 rep
   uv run python -m ccbench.run.orchestrate run --plan main   # 20 tasks/benchmark x 3 reps
 
 Trial order: models are blocked (each loaded once). Within a (model, rep)
@@ -18,7 +18,7 @@ Per trial (paper §Measurement Infrastructure, Procedure):
 Outcomes: a trial whose agent never reached the model, or that failed in
 environment setup / agent install / verification, is *invalid*: it is moved to
 attempts/ and retried (up to MAX_ATTEMPTS per invocation), never written as an
-unresolved result. Agent timeouts, the turn cap, context overflow and agent
+unresolved result. Agent timeouts, context overflow and agent
 crashes are *censored* (scored unresolved, energy kept) as the paper specifies.
 """
 
@@ -44,11 +44,76 @@ from ccbench.energy import integrate
 from ccbench.energy.cpu import CpuMeter
 from ccbench.run import prebake
 
-MAX_ATTEMPTS = 2
+
+# The orchestrator runs detached on Windows; without this every console child
+# (ssh, docker, harbor, netstat) would pop up its own window.
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+
+
+def _run(*a, **kw):
+    return subprocess.run(*a, **_NO_WINDOW, **kw)
+
+
+def _popen(*a, **kw):
+    return subprocess.Popen(*a, **_NO_WINDOW, **kw)
+
+MAX_ATTEMPTS = 2  # invalid attempts (environment, agent install, verifier, leakage)
+MAX_LINK_LOSSES = 10  # model-server link lost mid-trial; retried without using an attempt
+HALT_AFTER_ABANDONED = 3  # consecutive abandoned trials that stop the run (systemic fault)
 IDLE_WINDOW_S = 10
 
-CENSOR_EXCEPTIONS = {"AgentTimeoutError": "agent_timeout",
-                     "NonZeroAgentExitCodeError": "agent_crash"}
+def censor_reason(exc_type: str | None) -> str | None:
+    """Censoring for a Harbor exception, by class hierarchy: on a non-zero agent exit
+    Harbor raises the subclass whose pattern last matched the agent's stdout, which
+    for bash agents includes tool output (e.g. a curl "Connection refused")."""
+    if not exc_type:
+        return None
+    if exc_type == "AgentTimeoutError":
+        return "agent_timeout"
+    from harbor.agents.installed import base as hb
+
+    cls = getattr(hb, exc_type, None)
+    if isinstance(cls, type) and issubclass(cls, hb.ContextWindowExceededError):
+        return "context_overflow"
+    if isinstance(cls, type) and issubclass(cls, hb.NonZeroAgentExitCodeError):
+        return "agent_crash"
+    return None
+
+
+class SparkLinkLost(httpx.TransportError):
+    """The proxy lost vLLM mid-trial: infrastructure, retried without using an attempt."""
+
+
+def upstream_access(task_dir: Path, harbor_dir: Path) -> str | None:
+    """Pre-declared leakage screen (SWE-rebench): did any tool call the agent issued
+    reference the task's upstream repository or pull request? Only tool-call arguments
+    are searched (not tool output), since the repository's own files (READMEs, build
+    metadata) legitimately contain its URL. Returns the matched reference, if any."""
+    cfg = task_dir / "tests" / "config.json"
+    if not cfg.exists():
+        return None
+    inst = json.loads(cfg.read_text(encoding="utf-8"))
+    repo = str(inst.get("repo", "")).lower()
+    if not repo:
+        return None
+    needles = [f"github.com/{repo}", f"api.github.com/repos/{repo}", f"codeload.github.com/{repo}",
+               f"raw.githubusercontent.com/{repo}", f"github.com:{repo}"]
+    if inst.get("pr_url"):
+        needles.append(str(inst["pr_url"]).lower())
+    for f in harbor_dir.rglob("agent/trajectory.json"):
+        try:
+            steps = json.loads(f.read_text(encoding="utf-8")).get("steps") or []
+        except (OSError, json.JSONDecodeError):
+            continue
+        for s in steps:
+            if s.get("source") != "agent":
+                continue
+            for tc in s.get("tool_calls") or []:
+                args = json.dumps(tc.get("arguments"), ensure_ascii=False).lower()
+                for n in needles:
+                    if n in args:
+                        return f"{n} in {tc.get('function_name')} call (step {s.get('step_id')})"
+    return None
 
 
 # ----------------------------------------------------------------------------
@@ -91,16 +156,16 @@ def build_plan(plan: str, harnesses: list[str], models: list[str], benchmarks: l
 # Spark services
 # ----------------------------------------------------------------------------
 def ssh(cmd: str, check: bool = True, timeout: int = 900) -> subprocess.CompletedProcess:
-    return subprocess.run(["ssh", "-o", "BatchMode=yes", C.SPARK_SSH, cmd], text=True,
+    return _run(["ssh", "-o", "BatchMode=yes", C.SPARK_SSH, cmd], text=True,
                           capture_output=True, check=check, timeout=timeout, stdin=subprocess.DEVNULL)
 
 
 def push_code() -> None:
     """Copy the ccbench package and Spark scripts to ~/ccbench/repo on the Spark."""
     ssh("mkdir -p ~/ccbench/repo")
-    tar = subprocess.Popen(["tar", "-C", str(C.ROOT), "--exclude=__pycache__", "-cf", "-",
+    tar = _popen(["tar", "-C", str(C.ROOT), "--exclude=__pycache__", "-cf", "-",
                             "ccbench", "scripts"], stdout=subprocess.PIPE)
-    subprocess.run(["ssh", "-o", "BatchMode=yes", C.SPARK_SSH, "tar -C ~/ccbench/repo -xf -"],
+    _run(["ssh", "-o", "BatchMode=yes", C.SPARK_SSH, "tar -C ~/ccbench/repo -xf -"],
                    stdin=tar.stdout, check=True)
     tar.wait()
 
@@ -111,23 +176,23 @@ def _kill_port_holders(ports: list[int]) -> None:
     would then exit at once. Only ssh processes on these exact ports are touched."""
     pids: set[int] = set()
     if os.name == "nt":
-        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+        out = _run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
         for line in out.splitlines():
             parts = line.split()
             if len(parts) >= 5 and parts[3] == "LISTENING" and                     any(parts[1].endswith(f":{p}") for p in ports):
                 pids.add(int(parts[4]))
         for pid in pids:
-            name = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            name = _run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                                   capture_output=True, text=True).stdout.lower()
             if "ssh.exe" in name:
-                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+                _run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
     else:
         for p in ports:
-            out = subprocess.run(["lsof", "-ti", f"tcp:{p}", "-sTCP:LISTEN", "-c", "ssh"],
+            out = _run(["lsof", "-ti", f"tcp:{p}", "-sTCP:LISTEN", "-c", "ssh"],
                                  capture_output=True, text=True).stdout
             pids.update(int(x) for x in out.split())
         for pid in pids:
-            subprocess.run(["kill", str(pid)], capture_output=True)
+            _run(["kill", str(pid)], capture_output=True)
 
 
 def _listening(port: int) -> bool:
@@ -186,10 +251,10 @@ class Tunnel:
         for local, remote in ((C.VLLM_URL, 8000), (C.AUX_URL, 8100), (C.PRUNER_URL, 8101),
                               (C.ZEUS_URL, 8200)):
             fwd += ["-L", f"{httpx.URL(local).port}:127.0.0.1:{remote}"]
-        self.proc = subprocess.Popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
+        self.proc = _popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
                                       "-o", "ExitOnForwardFailure=yes", *fwd, C.SPARK_SSH],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)  # must not hold the caller's pipes
+                                     stderr=(C.RUNS_DIR / "tunnel_ssh.log").open("a"))  # not the caller's pipes
         for _ in range(30):
             if _up(f"{C.ZEUS_URL}/now"):
                 return
@@ -204,10 +269,14 @@ def served_model() -> str | None:
         return None
 
 
-def ensure_model(model: str, log: "RunLog") -> bool:
-    """Serve ``model``; returns True if a (re)load happened."""
-    if served_model() == model:
+def ensure_model(model: str, log: "RunLog", force: bool = False) -> bool:
+    """Serve ``model``; returns True if a (re)load happened. ``force`` replaces a
+    server that answers metadata requests but no longer completes any."""
+    if served_model() == model and not force:
         return False
+    if force:
+        log.event("model_restart", model=model, reason="unresponsive")
+        print(f"[orchestrate] restarting unresponsive {model}", flush=True)
     spec = C.MODELS[model]
     t0 = time.time()
     args = " ".join(shlex.quote(a) for a in spec.vllm_args)
@@ -219,10 +288,14 @@ def ensure_model(model: str, log: "RunLog") -> bool:
             log.event("model_loaded", model=model, seconds=time.time() - t0)
             print(f"[orchestrate] {model} ready after {time.time() - t0:.0f}s", flush=True)
             return True
-        alive = ssh("tmux -L ccbench-vllm has-session 2>/dev/null && echo yes", check=False).stdout.strip()
-        if alive != "yes":
+        try:
+            chk = ssh("tmux -L ccbench-vllm has-session 2>/dev/null && echo yes", check=False, timeout=60)
+        except subprocess.TimeoutExpired:
+            chk = None
+        # ssh exits 255 when it cannot reach the Spark: that is the network, not vLLM
+        if chk is not None and chk.returncode != 255 and chk.stdout.strip() != "yes":
             tail = ssh(f"tail -60 ~/ccbench/vllm-{model}.log", check=False).stdout
-            raise RuntimeError(f"vLLM container exited while loading {model}:\n{tail}")
+            raise RuntimeError(f"vLLM exited while loading {model}:\n{tail}")
         time.sleep(10)
     raise TimeoutError(f"vLLM did not come up for {model}")
 
@@ -280,8 +353,65 @@ def zeus_timeline(t0: float, t1: float, offset: float) -> dict:
     return r.json()
 
 
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Stop a Harbor run and everything it started."""
+    if sys.platform == "win32":
+        _run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        import signal
+
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)  # started with start_new_session=True
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def _remove_task_containers(task: str) -> None:
+    """Containers and networks of an aborted trial (trials run one at a time, so any are
+    this one's). Harbor removes them itself only when it exits normally."""
+    names = _run(["docker", "ps", "-a", "--format", "{{.Names}}", "--filter", f"name={task}__"],
+                 capture_output=True, text=True).stdout.split()
+    for n in names:
+        _run(["docker", "rm", "-f", n], capture_output=True)
+    prune_trial_networks()
+
+
+HARBOR_NETWORK_SUFFIX = "__env_default"  # Harbor's compose project "<task>__<id>__env"
+
+
+def prune_trial_networks() -> int:
+    """Remove unused trial networks left by Harbor runs that did not exit normally.
+    Each trial creates one, and Docker's address pools run out after a few dozen
+    (every later trial then fails to start). Docker refuses to remove a network that
+    is in use, and networks not created by Harbor are never touched."""
+    names = _run(["docker", "network", "ls", "--format", "{{.Name}}"],
+                 capture_output=True, text=True).stdout.split()
+    removed = 0
+    for n in names:
+        if n.endswith(HARBOR_NETWORK_SUFFIX):
+            removed += _run(["docker", "network", "rm", n], capture_output=True).returncode == 0
+    return removed
+
+
 def reset_prefix_cache() -> None:
-    httpx.post(f"{C.VLLM_URL}/reset_prefix_cache", timeout=60).raise_for_status()
+    try:
+        httpx.post(f"{C.VLLM_URL}/reset_prefix_cache", timeout=120).raise_for_status()
+    except httpx.TimeoutException as e:  # the engine is wedged (seen: GPU busy, no requests)
+        raise SparkLinkLost(f"vLLM did not reset its prefix cache: {e!r}") from e
+
+
+def model_responsive(model: str) -> bool:
+    """A 1-token completion: /health and /v1/models answer even when the engine is wedged."""
+    try:
+        r = httpx.post(f"{C.VLLM_URL}/v1/chat/completions", timeout=120, json={
+            "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]})
+        return r.status_code == 200
+    except httpx.HTTPError:
+        return False
 
 
 # ----------------------------------------------------------------------------
@@ -315,6 +445,56 @@ def tool_error_stats(harbor_dir: Path) -> dict | None:
     return {"tool_calls": n, "tool_errors": err, "error_rate": err / n if n else None}
 
 
+OPENCODE_BUILTIN_TOOLS = {"bash", "read", "edit", "write", "grep", "glob", "list", "patch",
+                          "multiedit", "todowrite", "todoread", "task", "webfetch", "websearch",
+                          "skill", "lsp", "invalid", "question", "apply_patch"}
+
+
+def tool_activation(harbor_dir: Path, tool: str | None) -> dict | None:
+    """RQ5 activation: the terminal tool's own usage record (dumped by OpenCodeCC after
+    the agent ran) and the number of non-builtin (MCP) tool calls, which is how Pare acts."""
+    if not tool:
+        return None
+    from ccbench.agents.opencode_cc import TOOL_STATS_FILE
+
+    stats = next(iter(harbor_dir.rglob(TOOL_STATS_FILE)), None)
+    calls: dict[str, int] = {}
+    for log in harbor_dir.rglob("opencode.txt"):
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                part = json.loads(line).get("part") or {}
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if part.get("type") == "tool" and part.get("tool") not in OPENCODE_BUILTIN_TOOLS:
+                calls[part.get("tool")] = calls.get(part.get("tool"), 0) + 1
+    raw = stats.read_text(encoding="utf-8", errors="replace") if stats else None
+    return {"mcp_calls": sum(calls.values()), "mcp_calls_by_tool": calls,
+            "tool_commands": tool_commands(raw), "tool_stats": raw[:50_000] if raw else None}
+
+
+def tool_commands(raw: str | None) -> int | None:
+    """Commands the terminal tool reports having handled, from its usage record."""
+    import re
+
+    if not raw:
+        return None
+    text = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+    try:  # rtk / tokf / lean-ctx print JSON
+        d = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        d = d.get("summary", d)
+        if isinstance(d.get("total_commands"), int):
+            return d["total_commands"]
+    except ValueError:
+        pass
+    m = (re.search(r"(?im)^\W*commands:?\s+(\d+)", text)  # lowfat / ztk text summaries
+         or re.search(r"(?im)^entries:\s+(\d+)", text))  # tokenjuice: one entry per compacted result
+    if m:
+        return int(m.group(1))
+    # the tool ran but recorded nothing (lowfat: "No data yet", ztk: "no savings log yet"):
+    # zero activations, as opposed to a missing or unreadable record (None)
+    return 0 if re.search(r"(?i)no data yet|no savings log yet", text) else None
+
+
 def harbor_trial_result(harbor_dir: Path) -> dict:
     """The trial-level result.json Harbor wrote (the one with agent/verifier info)."""
     found: dict = {}
@@ -336,7 +516,6 @@ def reward_of(hr: dict) -> float | None:
 
 
 def harbor_cmd(t: Trial, trial_dir: Path, task_dir: Path) -> list[str]:
-    spec = C.BENCHMARKS[t.benchmark]
     h = C.HARNESSES[t.harness]
     proxy_base = f"http://{C.PROXY_HOST_FROM_CONTAINER}:{C.PROXY_PORT}"
     exe = Path(sys.executable).parent / ("harbor.exe" if os.name == "nt" else "harbor")
@@ -377,24 +556,39 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
     idle_w = zeus_energy_fn(offset)([(now - IDLE_WINDOW_S, now)])[0] / IDLE_WINDOW_S
     cpu_idle_w = cpu_idle_j / IDLE_WINDOW_S if cpu_idle_j is not None else None
 
+    prepared = prebake.prepared_task_dir(t.benchmark, t.task)
     reset_prefix_cache()
     httpx.post(f"{proxy_url}/admin/trials", timeout=600, json={
         "trial_id": t.id, "method": t.condition.method, "model": t.model,
         "trial_dir": str(trial_dir), "run_dir": str(group_dir),
         "meta": {"harness": t.harness, "benchmark": t.benchmark, "task": t.task, "rep": t.rep,
-                 "instruction": (C.BENCHMARKS[t.benchmark].task_dir(t.task) / "instruction.md")
-                 .read_text(encoding="utf-8"),
+                 "instruction": (prepared / "instruction.md").read_text(encoding="utf-8"),
                  "terminal_tool": t.condition.terminal_tool},
     }).raise_for_status()
     httpx.post(f"{C.ZEUS_URL}/window/begin", json={"key": t.id}, timeout=30).raise_for_status()
 
-    cmd = harbor_cmd(t, trial_dir, prebake.prepared_task_dir(t.benchmark, t.task))
+    cmd = harbor_cmd(t, trial_dir, prepared)
     (trial_dir / "harbor_cmd.txt").write_text(shlex.join(cmd))
     t_start = time.time()
     with (trial_dir / "harbor.log").open("w", encoding="utf-8") as hl:
-        proc = subprocess.run(cmd, stdout=hl, stderr=subprocess.STDOUT, cwd=C.ROOT,
-                              stdin=subprocess.DEVNULL,
-                              env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
+        proc = _popen(cmd, stdout=hl, stderr=subprocess.STDOUT, cwd=C.ROOT,
+                      stdin=subprocess.DEVNULL, start_new_session=sys.platform != "win32",
+                      env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
+        # A transport error makes the trial invalid whatever happens next (the agent only
+        # retries the same request until its time limit), so stop it at the first one.
+        while proc.poll() is None:
+            time.sleep(15)
+            try:
+                lost = httpx.get(f"{proxy_url}/admin/trials/{t.id}", timeout=10).json().get("transport_errors")
+            except (httpx.HTTPError, ValueError):
+                continue
+            if lost:
+                log.event("trial_aborted", trial_id=t.id, reason=f"{lost} transport errors")
+                print(f"    aborting: lost the model server ({lost} transport errors)", flush=True)
+                _kill_tree(proc)
+                _remove_task_containers(t.task)
+                break
+        proc.wait()
     t_end = time.time()
     zw = httpx.post(f"{C.ZEUS_URL}/window/end", json={"key": t.id}, timeout=30)
     zeus_window = zw.json() if zw.status_code == 200 else None
@@ -405,20 +599,32 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
     records = integrate.load_proxy_log(trial_dir / "proxy.jsonl")
     calls = [r for r in records if r.get("kind") in ("agent", "aux_call") and "infer_end" in r]
 
-    invalid = None
-    if not hr:
+    task_dir = C.BENCHMARKS[t.benchmark].task_dir(t.task)
+    status = httpx.get(f"{proxy_url}/admin/trials/{t.id}", timeout=60).json()
+    invalid, link_lost = None, False
+    if status.get("transport_errors"):  # first: an aborted trial has no Harbor result
+        invalid, link_lost = f"lost the model server ({status['transport_errors']} transport errors)", True
+    elif not hr:
         invalid = f"no harbor result (exit {proc.returncode})"
     elif not calls:
         invalid = f"agent never reached the model ({exc_type or 'no exception'})"
-    elif exc_type and exc_type not in CENSOR_EXCEPTIONS:
-        invalid = f"harbor exception {exc_type}"
+    elif exc_type and not status.get("censored") and censor_reason(exc_type) is None:
+        invalid = f"harbor exception {exc_type}"  # environment / verifier failure
+    elif not exc_type and reward_of(hr) is None:
+        invalid = "verifier produced no reward"
+    elif leak := upstream_access(task_dir, trial_dir / "harbor"):
+        invalid = f"agent accessed the upstream fix ({leak})"
 
     summary = httpx.post(f"{proxy_url}/admin/trials/{t.id}/finish",
                          params={"accept": invalid is None}, timeout=600).json()
+    if summary.get("method_error") and invalid is None:  # e.g. TACO could not save its pool
+        invalid = f"method failed to finish: {summary['method_error'][:300]}"
     if invalid:
         log.event("trial_invalid", trial_id=t.id, reason=invalid, exc=exc.get("exception_message", "")[:500])
         shutil.move(str(trial_dir), str(run_dir / "attempts" / f"{t.id}__{int(time.time())}"))
         print(f"    INVALID: {invalid}", flush=True)
+        if link_lost:
+            raise SparkLinkLost(invalid)
         return None
 
     # agent window: first model request .. last model response (container build,
@@ -430,9 +636,7 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
     (trial_dir / "gpu_power.json").write_text(json.dumps(zeus_timeline(win[0] - 1, win[1] + 1, off)))
 
     reward = reward_of(hr)
-    censored = (summary.get("censored") or CENSOR_EXCEPTIONS.get(exc_type or "")
-                # harnesses with their own step limit (mini-swe-agent) stop at the cap cleanly
-                or ("max_turns" if metrics["turns"] >= C.MAX_TURNS else None))
+    censored = summary.get("censored") or censor_reason(exc_type)  # proxy's view first
     result = {
         "trial_id": t.id, "harness": t.harness, "model": t.model, "benchmark": t.benchmark,
         "task": t.task,
@@ -445,6 +649,7 @@ def run_trial(t: Trial, run_dir: Path, log: RunLog, proxy_url: str, cpu: CpuMete
         "clock_offset_s": off, "clock_drift_s": end_offset - offset,
         "zeus_trial_window": zeus_window,
         "agent_tool_errors": tool_error_stats(trial_dir / "harbor"),
+        "tool_activation": tool_activation(trial_dir / "harbor", t.condition.terminal_tool),
         "verifier_rewards": (hr.get("verifier_result") or {}).get("rewards"),
         "harbor_timing": {k: hr.get(k) for k in
                           ("environment_setup", "agent_setup", "agent_execution", "verifier")},
@@ -481,7 +686,7 @@ def start_proxy(run_dir: Path) -> tuple[subprocess.Popen | None, str]:
     if _up(f"{url}/health"):
         return None, url
     logf = (run_dir / "proxy.log").open("a")
-    proc = subprocess.Popen([sys.executable, "-m", "ccbench.proxy.server"], cwd=C.ROOT,
+    proc = _popen([sys.executable, "-m", "ccbench.proxy.server"], cwd=C.ROOT,
                             stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     for _ in range(60):
         if _up(f"{url}/health"):
@@ -490,7 +695,7 @@ def start_proxy(run_dir: Path) -> tuple[subprocess.Popen | None, str]:
     raise RuntimeError("proxy did not start; see proxy.log")
 
 
-def wait_for_tunnel(tunnel: Tunnel, log: "RunLog", max_s: float = 1800) -> None:
+def wait_for_tunnel(tunnel: Tunnel, log: "RunLog", max_s: float = 4 * 3600) -> None:
     """Ride out network outages between trials instead of aborting the run."""
     t0 = time.time()
     while True:
@@ -505,9 +710,20 @@ def wait_for_tunnel(tunnel: Tunnel, log: "RunLog", max_s: float = 1800) -> None:
             time.sleep(30)
 
 
-def start_spark_services() -> Tunnel:
-    push_code()
-    out = ssh("bash ~/ccbench/repo/scripts/spark/zeus_serve.sh", check=False)
+def start_spark_services(max_s: float = 4 * 3600) -> Tunnel:
+    """Push code, start the Zeus service and open the tunnel, riding out an
+    unreachable Spark (network outage) like wait_for_tunnel does between trials."""
+    t0 = time.time()
+    while True:
+        try:
+            push_code()
+            out = ssh("bash ~/ccbench/repo/scripts/spark/zeus_serve.sh", check=False)
+            break
+        except (subprocess.SubprocessError, OSError) as e:  # ssh failed or timed out
+            if time.time() - t0 > max_s:
+                raise
+            print(f"[setup] Spark unreachable ({e!r:.200}); retrying in 30 s", flush=True)
+            time.sleep(30)
     if out.returncode != 0:
         raise RuntimeError(f"Zeus service failed to start:\n{out.stdout}\n{out.stderr}")
     tunnel = Tunnel()
@@ -557,7 +773,9 @@ def cmd_run(a: argparse.Namespace) -> None:
     cpu = CpuMeter()
     log.event("run_start", plan=a.plan, n=len(plan), todo=len(todo), cpu_energy=cpu.enabled)
     try:
+        abandoned_in_a_row = 0
         for i, t in enumerate(todo, 1):
+            prune_trial_networks()
             wait_for_tunnel(tunnel, log)
             try:
                 loaded = ensure_model(t.model, log)
@@ -569,7 +787,10 @@ def cmd_run(a: argparse.Namespace) -> None:
             if loaded:  # let the GPU settle after a load before measuring idle power
                 time.sleep(C.COOLDOWN_S)
             print(f"[orchestrate] ({i}/{len(todo)}) {t.id}", flush=True)
-            for attempt in range(1, MAX_ATTEMPTS + 1):
+            attempt = link_losses = 0
+            r = None
+            while attempt < MAX_ATTEMPTS and link_losses < MAX_LINK_LOSSES:
+                attempt += 1
                 wait_for_tunnel(tunnel, log)
                 try:
                     r = run_trial(t, run_dir, log, proxy_url, cpu)
@@ -577,11 +798,35 @@ def cmd_run(a: argparse.Namespace) -> None:
                     log.event("trial_error", trial_id=t.id, attempt=attempt, error=repr(e)[:2000])
                     print(f"    ERROR {e!r}", flush=True)
                     r = None
+                    if isinstance(e, httpx.TransportError):
+                        # lost the Spark link: not the trial's fault, retry once it is back
+                        attempt -= 1
+                        link_losses += 1
+                        wait_for_tunnel(tunnel, log)
+                        if not model_responsive(t.model):
+                            try:
+                                ensure_model(t.model, log, force=True)
+                            except Exception as e2:  # retried on the next attempt, never fatal
+                                log.event("model_restart_failed", model=t.model, error=repr(e2)[:2000])
+                                print(f"    model restart failed: {e2!r:.300}", flush=True)
                 if r is not None:
                     print(f"    resolved={r['resolved']} wall={r['wall_s']:.0f}s "
                           f"turns={r['metrics']['turns']} censored={r['censored']}", flush=True)
                     break
                 time.sleep(C.COOLDOWN_S - IDLE_WINDOW_S)
+            if r is None:  # reported as a missing cell; a later invocation retries it
+                log.event("trial_abandoned", trial_id=t.id, attempts=attempt, link_losses=link_losses)
+                print(f"    ABANDONED after {attempt} invalid attempts, {link_losses} link losses", flush=True)
+                abandoned_in_a_row += 1
+                if abandoned_in_a_row >= HALT_AFTER_ABANDONED:
+                    # a systemic fault (e.g. Docker) would otherwise abandon the whole plan;
+                    # stopping keeps every remaining trial for the next invocation
+                    log.event("run_halted", reason=f"{abandoned_in_a_row} trials abandoned in a row")
+                    print(f"[orchestrate] HALTED: {abandoned_in_a_row} trials abandoned in a row; "
+                          "fix the cause and re-run (abandoned trials are retried)", flush=True)
+                    break
+            else:
+                abandoned_in_a_row = 0
             time.sleep(C.COOLDOWN_S - IDLE_WINDOW_S)  # the rest is measured as idle
     finally:
         log.event("run_end")

@@ -43,3 +43,7 @@ class CpuMeter:
             except Exception:
                 return None
         return sum((m.cpu_energy or {}).values())
+
+    def discard(self, key: str) -> None:
+        """Close a window if it is open (e.g. left behind by an interrupted trial)."""
+        self.end(key)

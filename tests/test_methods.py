@@ -251,3 +251,15 @@ def test_taco_feedback_channel(ctx, monkeypatch):
     assert seen["compression_feedback"] == "need_full_output"
     assert "compression_feedback" in out[0]["content"]  # TACO's note in the system prompt
     assert json.loads(out[2]["tool_calls"][0]["function"]["arguments"])["compression_feedback"] == "need_full_output"
+
+
+def test_taco_rule_pool_saves_repeatedly(tmp_path):
+    """The vendored pool's atomic write must replace an existing file on every OS."""
+    from ccbench.methods_vendor.taco.compression.rule_cache import RuleCache
+
+    rc = RuleCache(cache_path=tmp_path / "pool.json")
+    rules = rc.load("debugging")
+    for _ in range(3):
+        rc.save("debugging", rules)
+    assert len(rc.load("debugging")) == len(rules)
+    assert not (tmp_path / "pool.tmp").exists()

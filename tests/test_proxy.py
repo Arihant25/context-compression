@@ -90,12 +90,6 @@ async def test_proxy_swe_pruner_strips_focus_question(tmp_path):
     assert summary["method_stats"]["focus_questions"] == 1
 
 
-async def test_turn_cap(tmp_path, monkeypatch):
-    monkeypatch.setattr(C, "MAX_TURNS", 0)
-    chunks, summary, log = await _roundtrip(tmp_path, "baseline")
-    assert summary["censored"] == "max_turns" and SEEN == []
-
-
 async def test_compressor_fault_falls_back_and_is_logged(tmp_path, monkeypatch):
     from ccbench.proxy.methods.obs_masking import ObservationMasking
 
@@ -190,6 +184,7 @@ async def test_transport_error_is_logged_and_turn_not_consumed(tmp_path, monkeyp
         raise httpx.ReadError("tunnel dropped")
 
     monkeypatch.setattr(S5, "_stream_upstream", broken)
+    monkeypatch.setattr(C, "UPSTREAM_RETRY_S", 0)  # link down for longer than the retry window
     proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S5.app), base_url="http://proxy")
     await proxy.post("/admin/trials", json={"trial_id": "T5", "method": "baseline", "model": "qwen36-35b-a3b",
                                             "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
@@ -216,3 +211,73 @@ async def test_only_allowlisted_fields_reach_vllm(tmp_path):
     up = SEEN[0]
     assert "frequency_penalty" not in up and "seed" not in up and "logprobs" not in up
     assert up["top_p"] == 0.95 and up["top_k"] == 64 and up["tools"] == tools
+
+
+async def test_failing_method_finish_is_reported_and_trial_can_reregister(tmp_path, monkeypatch):
+    """A method that fails in finish() (e.g. TACO unable to save its rule pool) must be
+    reported, not crash the proxy, and must not block re-registering the trial."""
+    from ccbench.proxy.methods.base import Baseline
+
+    def boom(self, accept=True):
+        raise FileExistsError("pool save failed")
+
+    monkeypatch.setattr(Baseline, "finish", boom)
+    chunks, summary, log = await _roundtrip(tmp_path, "baseline")
+    assert summary["method_error"] and "pool save failed" in summary["method_error"]
+    assert summary["method_stats"] is None
+    monkeypatch.undo()
+    chunks, summary, log = await _roundtrip(tmp_path, "baseline")  # same trial id again
+    assert summary["method_error"] is None
+
+
+async def _one_call_with_upstream(tmp_path, monkeypatch, tid, upstream):
+    import ccbench.proxy.server as S7
+
+    monkeypatch.setattr(S7, "_stream_upstream", upstream)
+    monkeypatch.setattr(S7.asyncio, "sleep", _no_sleep)
+    proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=S7.app), base_url="http://proxy")
+    await proxy.post("/admin/trials", json={"trial_id": tid, "method": "baseline", "model": "qwen36-35b-a3b",
+                                            "trial_dir": str(tmp_path / "t"), "run_dir": str(tmp_path / "r")})
+    tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+    r = await proxy.post(f"/t/{tid}/v1/chat/completions", json={"messages": make_history(2), "tools": tools})
+    s = (await proxy.post(f"/admin/trials/{tid}/finish")).json()
+    rec = json.loads((tmp_path / "t" / "proxy.jsonl").read_text().splitlines()[0])
+    return r, s, rec
+
+
+_REAL_SLEEP = asyncio.sleep
+
+
+async def _no_sleep(s):  # retry back-off without waiting
+    await _REAL_SLEEP(0)
+
+
+async def test_transient_link_failure_is_retried_transparently(tmp_path, monkeypatch):
+    calls = []
+
+    async def flaky(up):
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1}, "first_token": None,
+                "reasoning_chars": 0}
+
+    r, s, rec = await _one_call_with_upstream(tmp_path, monkeypatch, "T8", flaky)
+    assert r.status_code == 200 and len(calls) == 2
+    assert s["transport_errors"] == 0 and s["upstream_retries"] == 1 and s["turns"] == 1
+    (retry,) = rec["upstream_retries"]
+    assert "RemoteProtocolError" in retry["error"] and retry["end"] <= rec["infer_start"]
+    assert "error" not in rec
+
+
+async def test_stall_is_not_retried(tmp_path, monkeypatch):
+    calls = []
+
+    async def stalled(up):
+        calls.append(1)
+        raise httpx.ReadTimeout("no output")
+
+    r, s, rec = await _one_call_with_upstream(tmp_path, monkeypatch, "T9", stalled)
+    assert r.status_code == 502 and len(calls) == 1
+    assert s["transport_errors"] == 1 and s["upstream_retries"] == 0
