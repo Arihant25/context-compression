@@ -13,7 +13,7 @@ attrs==26.1.0
 blake3==1.0.8
 cachetools==7.1.4
 cbor2==6.1.1
-certifi==2026.5.20
+certifi==2026.10.19
 cffi==2.0.0
 charset-normalizer==3.4.7
 click==8.4.1
@@ -116,7 +116,7 @@ nvtx==0.2.15
 openai==2.38.0
 openai-harmony==0.0.8
 opencv-python-headless==4.13.0.92
-opentelemetry-api==1.42.1
+opentelemetry-api==1.45.1
 opentelemetry-exporter-otlp==1.42.1
 opentelemetry-exporter-otlp-proto-common==1.42.1
 opentelemetry-exporter-otlp-proto-grpc==1.42.1
@@ -130,7 +130,7 @@ packaging==26.2
 panda==0.3.1
 pandas==3.0.5
 partial-json-parser==0.2.1.1.post7
-pillow==12.2.0
+pillow==13.0.0
 prometheus-fastapi-instrumentator==8.0.0
 prometheus_client==0.25.0
 propcache==0.5.2
@@ -147,7 +147,7 @@ pydantic-settings==2.14.1
 pydantic_core==2.46.4
 pyelftools==0.33
 Pygments==2.20.0
-PyJWT==2.13.0
+PyJWT==2.15.0
 pynvvideocodec==2.0.4
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.2
